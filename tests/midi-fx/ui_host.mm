@@ -20,6 +20,7 @@ extern "C" void merlai_ui_test_show_response(NSView *, NSDictionary *);
 extern "C" void merlai_ui_test_append_conversation(NSView *, NSString *, NSString *);
 extern "C" NSUInteger merlai_ui_test_conversation_count(NSView *);
 extern "C" NSUInteger merlai_ui_test_candidate_count(NSView *);
+extern "C" BOOL merlai_ui_test_budget_reached(NSView *);
 
 static NSView *find(NSView *root, NSString *identifier) {
   if ([root.accessibilityIdentifier isEqualToString:identifier]) return root;
@@ -31,6 +32,8 @@ static NSView *find(NSView *root, NSString *identifier) {
 int main() {
   @autoreleasepool {
     [NSApplication sharedApplication];
+    [[NSUserDefaults standardUserDefaults] setInteger:10000
+                                               forKey:@"MerlaiSessionTokenBudget"];
     NSView *panel = merlai_ui_test_create();
     assert(panel);
     NSWindow *window = [[NSWindow alloc]
@@ -52,10 +55,14 @@ int main() {
     auto *keyScale = (NSPopUpButton *)find(panel, @"merlai.key-scale");
     auto *assistant = (NSTextView *)find(panel, @"merlai.assistant-message");
     auto *usageSummary = (NSTextField *)find(panel, @"merlai.usage-summary");
+    auto *usageBudget = (NSPopUpButton *)find(panel, @"merlai.usage-budget");
     NSView *drag = find(panel, @"merlai.midi-drag");
     assert(prompt && placeholder && sourceName && endpoint && captureSummary && captureProgress &&
-           tabs && generation && editor && roll && purpose && keyScale && assistant && usageSummary && drag);
+           tabs && generation && editor && roll && purpose && keyScale && assistant && usageSummary &&
+           usageBudget && drag);
     assert([usageSummary.stringValue isEqualToString:@"AI利用量: まだありません"]);
+    assert(usageBudget.numberOfItems == 5);
+    assert([usageBudget.selectedItem.representedObject unsignedIntegerValue] == 10000);
     assert([prompt.accessibilityLabel isEqualToString:@"生成指示"]);
     assert(placeholder.accessibilityElement == NO);
     assert(placeholder.hidden);
@@ -69,6 +76,7 @@ int main() {
       @"merlai.purpose", @"merlai.provider", @"merlai.model", @"merlai.endpoint",
       @"merlai.plan", @"merlai.generate", @"merlai.tabs", @"merlai.editor-roll",
       @"merlai.tool.inspect-context", @"merlai.tool.explain-harmony",
+      @"merlai.usage-budget",
       @"merlai.editor-copy", @"merlai.editor-undo", @"merlai.editor-compare", @"merlai.editor-audition",
       @"merlai.editor-confirm"];
     NSEvent *probe = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSZeroPoint
@@ -192,6 +200,7 @@ int main() {
       @"usage": @{@"provider": @"codex", @"model": @"test", @"inputTokens": @40,
         @"outputTokens": @10, @"durationMs": @500, @"estimated": @YES}});
     assert([usageSummary.stringValue isEqualToString:@"推定 in 160 / out 40"]);
+    assert(!merlai_ui_test_budget_reached(panel));
     assert(merlai_ui_test_conversation_count(panel) == 4);
     assert([assistant.string containsString:@"あなた: 音数を減らす"]);
     assert([assistant.string containsString:@"Merlai: 更新しました"]);
@@ -201,12 +210,26 @@ int main() {
     assert([firstSuggestion acceptsFirstMouse:probe]);
     assert([drag acceptsFirstMouse:probe]);
 
+    merlai_ui_test_show_response(panel, @{@"message": @"予算警告テスト", @"suggestions": @[],
+      @"usage": @{@"provider": @"codex", @"model": @"test", @"inputTokens": @7000,
+        @"outputTokens": @800, @"durationMs": @100, @"estimated": @YES}});
+    assert(!merlai_ui_test_budget_reached(panel));
+    assert([usageSummary.accessibilityLabel containsString:@"上限の80%"]);
+    merlai_ui_test_show_response(panel, @{@"message": @"予算上限テスト", @"suggestions": @[],
+      @"usage": @{@"provider": @"codex", @"model": @"test", @"inputTokens": @1800,
+        @"outputTokens": @200, @"durationMs": @100, @"estimated": @YES}});
+    assert(merlai_ui_test_budget_reached(panel));
+    assert([usageSummary.accessibilityLabel containsString:@"上限に達しました"]);
+    [usageBudget selectItemWithTitle:@"上限なし"];
+    [usageBudget sendAction:usageBudget.action to:usageBudget.target];
+    assert(!merlai_ui_test_budget_reached(panel));
+
     auto *inspectContext = (NSButton *)find(panel, @"merlai.tool.inspect-context");
     auto *explainHarmony = (NSButton *)find(panel, @"merlai.tool.explain-harmony");
     [keyScale selectItemWithTitle:@"C Major"];
     [inspectContext sendAction:inspectContext.action to:inspectContext.target];
     [explainHarmony sendAction:explainHarmony.action to:explainHarmony.target];
-    assert(merlai_ui_test_conversation_count(panel) == 6);
+    assert(merlai_ui_test_conversation_count(panel) == 8);
     assert([assistant.string containsString:@"文脈分析"]);
     assert([assistant.string containsString:@"2音・C4〜E4"]);
     assert([assistant.string containsString:@"和声の手がかり"]);
