@@ -349,12 +349,11 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   Phrase _original, _current, _draft;
   std::vector<Phrase> _undo;
   MerlaiPromptTextView *_instruction;
-  NSTextField *_message, *_captureSummary, *_activeSource, *_usageLabel;
+  NSTextField *_message, *_captureSummary, *_activeSource, *_usageLabel, *_quotaLabel;
   NSTextView *_assistantMessage;
   NSTextField *_sourceName;
   NSTextField *_endpointField;
-  MerlaiPopUpButton *_sourcePopup, *_purposePopup, *_keyScalePopup, *_providerPopup, *_modelPopup,
-    *_budgetPopup;
+  MerlaiPopUpButton *_sourcePopup, *_purposePopup, *_keyScalePopup, *_providerPopup, *_modelPopup;
   NSButton *_plan, *_generateButton, *_apply, *_originalButton, *_revisedButton, *_undoButton,
     *_builtinButton;
   NSButton *_cancelButton;
@@ -584,25 +583,18 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _usageLabel.textColor = NSColor.secondaryLabelColor;
     _usageLabel.accessibilityIdentifier = @"merlai.usage-summary";
     [_assistantPanel addSubview:_usageLabel];
-    _budgetPopup = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(10, 252, 102, 24)];
-    _budgetPopup.font = [NSFont systemFontOfSize:9];
-    _budgetPopup.accessibilityIdentifier = @"merlai.usage-budget";
-    for (NSArray *entry in @[@[@"上限なし", @0], @[@"上限 2k", @2000],
-                             @[@"上限 5k", @5000], @[@"上限 10k", @10000],
-                             @[@"上限 25k", @25000]]) {
-      [_budgetPopup addItemWithTitle:entry[0]];
-      _budgetPopup.lastItem.representedObject = entry[1];
-    }
-    NSInteger savedBudget = [[NSUserDefaults standardUserDefaults]
-      integerForKey:@"MerlaiSessionTokenBudget"];
-    if (![[NSUserDefaults standardUserDefaults] objectForKey:@"MerlaiSessionTokenBudget"])
-      savedBudget = 10000;
-    for (NSMenuItem *item in _budgetPopup.itemArray)
-      if ([item.representedObject unsignedLongLongValue] == (uint64_t)savedBudget) {
-        [_budgetPopup selectItem:item]; break;
-      }
-    _budgetPopup.target = self; _budgetPopup.action = @selector(budgetChanged:);
-    [_assistantPanel addSubview:_budgetPopup];
+    _quotaLabel = [NSTextField labelWithString:@"Codex利用枠: 読み込み中…"];
+    _quotaLabel.frame = NSMakeRect(10, 253, 174, 20);
+    _quotaLabel.font = [NSFont systemFontOfSize:9];
+    _quotaLabel.textColor = NSColor.secondaryLabelColor;
+    _quotaLabel.accessibilityIdentifier = @"merlai.cloud-quota";
+    [_assistantPanel addSubview:_quotaLabel];
+    MerlaiButton *quotaRefresh = [[MerlaiButton alloc] initWithFrame:NSMakeRect(190, 251, 32, 24)];
+    quotaRefresh.title = @"↻"; quotaRefresh.target = self;
+    quotaRefresh.action = @selector(refreshCloudQuota:);
+    quotaRefresh.accessibilityLabel = @"Codex利用枠を更新";
+    quotaRefresh.accessibilityIdentifier = @"merlai.cloud-quota-refresh";
+    [_assistantPanel addSubview:quotaRefresh];
     NSScrollView *assistantScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(10, 134, 212, 114)];
     assistantScroll.borderType = NSNoBorder;
     assistantScroll.hasVerticalScroller = YES;
@@ -713,6 +705,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       block:^(NSTimer *t) { [weak poll]; }];
     _timer.tolerance = .08;
     [self refreshProviders:nil];
+    [self refreshCloudQuota:nil];
   }
   return self;
 }
@@ -1122,6 +1115,60 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   }
   return result;
 }
+- (NSString *)quotaResetText:(NSNumber *)timestamp {
+  if (![timestamp isKindOfClass:NSNumber.class]) return @"不明";
+  NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+  formatter.locale = [NSLocale localeWithLocaleIdentifier:@"ja_JP"];
+  formatter.dateFormat = @"M/d H:mm";
+  return [formatter stringFromDate:[NSDate dateWithTimeIntervalSince1970:timestamp.doubleValue]];
+}
+- (void)showCloudQuota:(NSDictionary *)quota {
+  NSDictionary *primary = quota[@"primary"], *secondary = quota[@"secondary"];
+  if (![primary isKindOfClass:NSDictionary.class] &&
+      ![secondary isKindOfClass:NSDictionary.class]) {
+    _quotaLabel.stringValue = @"Codex利用枠: 取得できません";
+    _quotaLabel.textColor = NSColor.secondaryLabelColor;
+    _quotaLabel.toolTip = @"Codexへログインし、更新を押してください。";
+    return;
+  }
+  double primaryUsed = [primary[@"usedPercent"] doubleValue];
+  double secondaryUsed = [secondary[@"usedPercent"] doubleValue];
+  _quotaLabel.stringValue = [NSString stringWithFormat:@"Codex 5h残%.0f%%・週残%.0f%%",
+    std::max(0.0, 100.0 - primaryUsed), std::max(0.0, 100.0 - secondaryUsed)];
+  NSString *plan = [quota[@"planType"] isKindOfClass:NSString.class]
+    ? [quota[@"planType"] capitalizedString] : @"契約";
+  _quotaLabel.toolTip = [NSString stringWithFormat:
+    @"%@ • 5時間 %.0f%%使用（%@リセット） • 週間 %.0f%%使用（%@リセット）",
+    plan, primaryUsed, [self quotaResetText:primary[@"resetsAt"]],
+    secondaryUsed, [self quotaResetText:secondary[@"resetsAt"]]];
+  BOOL allowed = ![quota[@"ordinaryUsageAllowed"] isKindOfClass:NSNumber.class] ||
+    [quota[@"ordinaryUsageAllowed"] boolValue];
+  double maxUsed = std::max(primaryUsed, secondaryUsed);
+  _quotaLabel.textColor = !allowed || maxUsed >= 100 ? NSColor.systemRedColor
+    : maxUsed >= 80 ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
+  _quotaLabel.accessibilityLabel = [NSString stringWithFormat:@"Codex契約利用枠、%@、%@",
+    _quotaLabel.stringValue, _quotaLabel.toolTip];
+}
+- (void)refreshCloudQuota:(id)sender {
+  _quotaLabel.stringValue = @"Codex利用枠: 読み込み中…";
+  __weak MerlaiPhrasePanel *weakSelf = self;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSString *error = nil;
+    NSData *data = [weakSelf runBridge:@[@"limits", @"codex"] input:nil error:&error];
+    NSDictionary *quota = data
+      ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MerlaiPhrasePanel *panel = weakSelf;
+      if (!panel) return;
+      if ([quota isKindOfClass:NSDictionary.class]) [panel showCloudQuota:quota];
+      else {
+        panel->_quotaLabel.stringValue = @"Codex利用枠: 取得できません";
+        panel->_quotaLabel.textColor = NSColor.secondaryLabelColor;
+        panel->_quotaLabel.toolTip = error.length ? error : @"Codexへログインしてください。";
+      }
+    });
+  });
+}
 - (void)setGenerationStage:(NSString *)stage message:(NSString *)message {
   _generationStage = message.length ? message : stage;
   if (!_generationStarted) _generationStarted = [NSDate date];
@@ -1384,37 +1431,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     [_conversation removeObjectsInRange:NSMakeRange(0, _conversation.count - 12)];
   [self renderConversation];
 }
-- (uint64_t)sessionTokenBudget {
-  return [_budgetPopup.selectedItem.representedObject unsignedLongLongValue];
-}
-- (uint64_t)sessionTokenTotal { return _sessionInputTokens + _sessionOutputTokens; }
-- (BOOL)isSessionTokenBudgetReached {
-  uint64_t budget = [self sessionTokenBudget];
-  return budget && [self sessionTokenTotal] >= budget;
-}
-- (void)updateUsageWarning {
-  uint64_t budget = [self sessionTokenBudget];
-  uint64_t total = [self sessionTokenTotal];
-  _usageLabel.accessibilityLabel = [NSString stringWithFormat:@"AI利用量、%@、%@",
-    _usageLabel.stringValue, _usageLabel.toolTip ?: @"セッション合計"];
-  if (!budget || !total) {
-    _usageLabel.textColor = NSColor.secondaryLabelColor;
-    return;
-  }
-  double ratio = (double)total / budget;
-  _usageLabel.textColor = ratio >= 1.0 ? NSColor.systemRedColor
-    : ratio >= 0.8 ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
-  if (ratio >= 0.8) {
-    NSString *warning = ratio >= 1.0 ? @"上限に達しました" : @"上限の80%を超えました";
-    _usageLabel.accessibilityLabel = [NSString stringWithFormat:@"%@。%@",
-      _usageLabel.accessibilityLabel ?: @"AI利用量", warning];
-  }
-}
-- (void)budgetChanged:(id)sender {
-  [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)[self sessionTokenBudget]
-                                            forKey:@"MerlaiSessionTokenBudget"];
-  [self updateUsageWarning];
-}
 - (void)showAssistantResponse:(NSDictionary *)response {
   NSDictionary *usage = response[@"usage"];
   if ([usage isKindOfClass:NSDictionary.class]) {
@@ -1430,7 +1446,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       @"AI利用量、%@、入力%lluトークン、出力%lluトークン、%@",
       estimate, (unsigned long long)_sessionInputTokens,
       (unsigned long long)_sessionOutputTokens, _usageLabel.toolTip];
-    [self updateUsageWarning];
   }
   [self appendConversationRole:@"assistant"
                        content:response[@"message"] ?: @"モデルから説明はありませんでした。"];
@@ -1475,10 +1490,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSDictionary *keyScale = _keyScalePopup.selectedItem.representedObject;
   uint32_t keyRoot = keyScale ? [keyScale[@"root"] unsignedIntValue] : 255;
   uint32_t scale = [keyScale[@"scale"] unsignedIntValue];
-  if (provider && [self isSessionTokenBudgetReached]) {
-    _message.stringValue = @"AI利用量がセッション上限に達しました。上限を変更するか「内蔵で生成」を選んでください。";
-    return;
-  }
   if (provider && ![provider[@"available"] boolValue]) {
     _message.stringValue = provider[@"detail"] ?: @"選択したモデルは利用できません。"; return;
   }
@@ -1619,7 +1630,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 }
 - (NSUInteger)conversationCountForTesting { return _conversation.count; }
 - (NSUInteger)candidateCountForTesting { return _candidates.count; }
-- (BOOL)isSessionTokenBudgetReachedForTesting { return [self isSessionTokenBudgetReached]; }
+- (void)showCloudQuotaForTesting:(NSDictionary *)quota { [self showCloudQuota:quota]; }
 #endif
 @end
 
@@ -1674,8 +1685,8 @@ extern "C" NSUInteger merlai_ui_test_conversation_count(NSView *view) {
 extern "C" NSUInteger merlai_ui_test_candidate_count(NSView *view) {
   return [(MerlaiPhrasePanel *)view candidateCountForTesting];
 }
-extern "C" BOOL merlai_ui_test_budget_reached(NSView *view) {
-  return [(MerlaiPhrasePanel *)view isSessionTokenBudgetReachedForTesting];
+extern "C" void merlai_ui_test_show_cloud_quota(NSView *view, NSDictionary *quota) {
+  [(MerlaiPhrasePanel *)view showCloudQuotaForTesting:quota];
 }
 #endif
 
