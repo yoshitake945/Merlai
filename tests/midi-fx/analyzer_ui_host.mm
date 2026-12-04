@@ -1,7 +1,9 @@
 #include "../../macos/MidiFX/Phrase.h"
 #import <Cocoa/Cocoa.h>
+#import "../../macos/MidiFX/UIPolling.h"
 #include <cassert>
 #include <cstdio>
+#include "polling_lifecycle.h"
 
 extern "C" NSView *merlai_analyzer_ui_test_create(void);
 extern "C" void merlai_analyzer_ui_test_set_capture(NSView *, const CaptureInfo *,
@@ -25,6 +27,8 @@ int main() {
       initWithContentRect:NSMakeRect(0, 0, 520, 220)
                 styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     window.contentView = panel;
+    [(MerlaiPollingView *)panel setTestWindowVisible:YES];
+    [(MerlaiPollingView *)panel updatePolling];
     auto *name = (NSTextField *)find(panel, @"merlai.analyzer-name");
     auto *summary = (NSTextField *)find(panel, @"merlai.analyzer-summary");
     auto *progress = (NSProgressIndicator *)find(panel, @"merlai.analyzer-progress");
@@ -50,6 +54,7 @@ int main() {
     assert(merlai_analyzer_ui_test_is_published(panel));
     assert(progress.doubleValue == 1);
     assert([summary.stringValue containsString:@"解析完了 • 3オンセット"]);
+    testPollingLifecycle(merlai_analyzer_ui_test_create, merlai_analyzer_ui_test_set_capture);
     puts("Analyzer capture continues while its shared name is being edited.");
   }
 }

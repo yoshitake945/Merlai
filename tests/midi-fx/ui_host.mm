@@ -1,10 +1,13 @@
 #include "../../macos/MidiFX/Phrase.h"
 #import <Cocoa/Cocoa.h>
+#import "../../macos/MidiFX/UIPolling.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <cassert>
 #include <cstdio>
+#include "polling_lifecycle.h"
 
 extern "C" NSView *merlai_ui_test_create(void);
+extern "C" void merlai_ui_test_generation_progress(NSView *, BOOL);
 extern "C" void merlai_ui_test_load_phrase(NSView *, const Phrase *);
 extern "C" uint32_t merlai_ui_test_draft_count(NSView *);
 extern "C" BOOL merlai_ui_test_is_editing_text(NSView *);
@@ -38,6 +41,8 @@ int main() {
       initWithContentRect:NSMakeRect(0, 0, 960, 720)
                 styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     window.contentView = panel;
+    [(MerlaiPollingView *)panel setTestWindowVisible:YES];
+    [(MerlaiPollingView *)panel updatePolling];
 
     auto *prompt = (NSTextView *)find(panel, @"merlai.instruction");
     auto *placeholder = (NSTextField *)find(panel, @"merlai.instruction-placeholder");
@@ -288,6 +293,23 @@ int main() {
     merlai_ui_test_load_phrase(panel, &phrase);
     assert(merlai_ui_test_candidate_count(panel) == 0);
     assert(newestCandidate.hidden && oldestCandidate.hidden);
+    // Hidden generation keeps its start time, but owns no elapsed-time timer.
+    auto *pollingView = (MerlaiPollingView *)panel;
+    merlai_ui_test_generation_progress(panel, YES);
+    NSDate *generationStart = [panel valueForKey:@"generationStarted"];
+    NSTimer *generationTimer = [panel valueForKey:@"generationTimer"];
+    assert(generationTimer.valid);
+    pollingView.testWindowVisible = NO; [pollingView updatePolling];
+    assert(!generationTimer.valid && ![panel valueForKey:@"generationTimer"]);
+    pollingView.testWindowVisible = YES; [pollingView updatePolling];
+    assert([[panel valueForKey:@"generationTimer"] isValid]);
+    assert(generationStart == [panel valueForKey:@"generationStarted"]);
+    pollingView.testWindowVisible = NO; [pollingView updatePolling];
+    merlai_ui_test_generation_progress(panel, NO);
+    pollingView.testWindowVisible = YES; [pollingView updatePolling];
+    assert(![panel valueForKey:@"generationTimer"]);
+
+    testPollingLifecycle(merlai_ui_test_create, merlai_ui_test_set_capture);
     puts("AU Cocoa UI focus, tab visibility, accessibility, and hit testing passed.");
   }
 }

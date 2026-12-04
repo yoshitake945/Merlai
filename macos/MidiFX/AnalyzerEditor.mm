@@ -1,5 +1,6 @@
 #include "Link.h"
 #include "Phrase.h"
+#import "UIPolling.h"
 #import <AudioUnit/AUCocoaUIView.h>
 #import <Cocoa/Cocoa.h>
 
@@ -13,15 +14,17 @@ static BOOL MerlaiAnalyzerIsEditingTextInView(NSView *root) {
     (delegate == root || [(NSView *)delegate isDescendantOf:root]);
 }
 
-@interface MerlaiAnalyzerPanel : NSView {
+@interface MerlaiAnalyzerPanel : MerlaiPollingView {
   AudioUnit _unit;
   uint64_t _instanceId;
   NSTextField *_name, *_status, *_summary;
   NSProgressIndicator *_progress;
-  NSTimer *_timer;
   BOOL _published;
+  BOOL _capturePresentationPending;
+  uint32_t _publishedCount;
 #if defined(MERLAI_UI_TESTING)
   BOOL _useTestCapture;
+  NSUInteger _testCaptureReads, _testPhraseReads;
   CaptureInfo _testCapture;
   Phrase _testPhrase;
 #endif
@@ -72,42 +75,44 @@ static BOOL MerlaiAnalyzerIsEditingTextInView(NSView *root) {
     [self addSubview:_status];
     merlai_link_set_kind(_instanceId, 1);
     merlai_link_rename(_instanceId, _name.stringValue.UTF8String);
-    __weak MerlaiAnalyzerPanel *weak = self;
-    _timer = [NSTimer scheduledTimerWithTimeInterval:.12 repeats:YES
-      block:^(NSTimer *timer) { [weak poll]; }];
+    [self startPollingWithInterval:.12];
   }
   return self;
 }
-- (void)dealloc { [_timer invalidate]; }
 - (void)rename:(id)sender {
   merlai_link_rename(_instanceId, _name.stringValue.UTF8String);
 }
 - (void)arm:(id)sender {
   UInt32 enabled = 1;
   if (AudioUnitSetProperty(_unit, Arm, 0, 0, &enabled, sizeof(enabled)) == noErr) {
-    _published = NO;
+    _published = NO; _capturePresentationPending = NO; self.capturePending = YES;
     _progress.doubleValue = 0;
     _summary.stringValue = @"待機中 — サイクル先頭から再生";
   }
 }
 - (OSStatus)readCaptureInfo:(CaptureInfo *)info {
 #if defined(MERLAI_UI_TESTING)
-  if (_useTestCapture) { *info = _testCapture; return noErr; }
+  if (_useTestCapture) { ++_testCaptureReads; *info = _testCapture; return noErr; }
 #endif
   UInt32 size = sizeof(*info);
   return AudioUnitGetProperty(_unit, CaptureProgress, 0, 0, info, &size);
 }
 - (OSStatus)readCapturedPhrase:(Phrase *)phrase {
 #if defined(MERLAI_UI_TESTING)
-  if (_useTestCapture) { *phrase = _testPhrase; return noErr; }
+  if (_useTestCapture) { ++_testPhraseReads; *phrase = _testPhrase; return noErr; }
 #endif
   UInt32 size = sizeof(*phrase);
   return AudioUnitGetProperty(_unit, ReadPhrase, 0, 0, phrase, &size);
 }
 - (void)poll {
+  MerlaiUITiming timing("analyzer.poll");
+  [self presentCapturedPhrase];
   // Analysis capture is independent from the shared-name field editor.
   CaptureInfo info{};
-  if ([self readCaptureInfo:&info] != noErr) return;
+  if ([self readCaptureInfo:&info] != noErr) { self.capturePending = NO; return; }
+  self.capturePending = info.state == Armed || info.state == Capturing ||
+    (info.state == Ready && !_published);
+  if (!self.presentationVisible && info.state != Ready) return;
   if (info.state == Capturing && info.end > info.start) {
     _progress.doubleValue = (info.position - info.start) / (info.end - info.start);
     _summary.stringValue = [NSString stringWithFormat:@"解析中 • %uオンセット", info.count];
@@ -118,18 +123,27 @@ static BOOL MerlaiAnalyzerIsEditingTextInView(NSView *root) {
       merlai_link_set_kind(_instanceId, 1);
       merlai_link_rename(_instanceId, _name.stringValue.UTF8String);
       merlai_link_publish(_instanceId, phrase);
-      _published = YES; _progress.doubleValue = 1;
-      _summary.stringValue = [NSString stringWithFormat:@"解析完了 • %uオンセット", phrase.count];
-      _status.stringValue = @"Generator側の入力元一覧から、この共有名を選択できます。";
+      _published = YES; _publishedCount = phrase.count;
+      _capturePresentationPending = YES; self.capturePending = NO;
+      [self presentCapturedPhrase];
     }
   } else if (info.state == Failed) {
     _progress.doubleValue = 0;
     _summary.stringValue = @"解析失敗 — 音のあるサイクルを確認";
   }
 }
+- (void)presentCapturedPhrase {
+  if (!self.presentationVisible || !_capturePresentationPending) return;
+  _capturePresentationPending = NO;
+  _progress.doubleValue = 1;
+  _summary.stringValue = [NSString stringWithFormat:@"解析完了 • %uオンセット", _publishedCount];
+  _status.stringValue = @"Generator側の入力元一覧から、この共有名を選択できます。";
+}
 #if defined(MERLAI_UI_TESTING)
 - (void)setCaptureInfoForTesting:(const CaptureInfo &)info phrase:(const Phrase &)phrase {
   _useTestCapture = YES; _testCapture = info; _testPhrase = phrase;
+  if (info.state == Armed) { _published = NO; _capturePresentationPending = NO; }
+  if (info.state == Armed || info.state == Capturing) self.capturePending = YES;
 }
 - (void)pollForTesting { [self poll]; }
 - (BOOL)isEditingTextForTesting { return MerlaiAnalyzerIsEditingTextInView(self); }

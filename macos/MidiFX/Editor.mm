@@ -1,6 +1,7 @@
 #include "Phrase.h"
 #include "Link.h"
 #include "MidiFile.h"
+#import "UIPolling.h"
 #import <AudioUnit/AUCocoaUIView.h>
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -15,6 +16,10 @@
 
 @interface MerlaiButton : NSButton @end
 @implementation MerlaiButton
+- (BOOL)sendAction:(SEL)action to:(id)target {
+  MerlaiUITiming timing("click.handler");
+  return [super sendAction:action to:target];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 @end
 
@@ -25,6 +30,10 @@
 
 @interface MerlaiSegmentedControl : NSSegmentedControl @end
 @implementation MerlaiSegmentedControl
+- (BOOL)sendAction:(SEL)action to:(id)target {
+  MerlaiUITiming timing("click.handler");
+  return [super sendAction:action to:target];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 @end
 
@@ -101,6 +110,14 @@
 @property(nonatomic, weak) NSTextField *placeholderLabel;
 @end
 @implementation MerlaiPromptTextView
+- (BOOL)becomeFirstResponder {
+  MerlaiUITiming timing("focus.handler");
+  return [super becomeFirstResponder];
+}
+- (void)keyDown:(NSEvent *)event {
+  MerlaiUITiming timing("key.handler");
+  [super keyDown:event];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)setPlaceholderString:(NSString *)placeholderString {
   _placeholderString = [placeholderString copy];
@@ -344,7 +361,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 }
 @end
 
-@interface MerlaiPhrasePanel : NSView <MerlaiMIDIDragSource, NSTextViewDelegate> {
+@interface MerlaiPhrasePanel : MerlaiPollingView <MerlaiMIDIDragSource, NSTextViewDelegate> {
   AudioUnit _unit;
   Phrase _original, _current, _draft;
   std::vector<Phrase> _undo;
@@ -363,7 +380,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   MerlaiPianoRoll *_roll, *_editorRoll;
   NSView *_generationView, *_editorView, *_assistantPanel;
   MerlaiSegmentedControl *_tabs;
-  NSTimer *_timer;
   NSTimer *_generationTimer;
   NSTask *_modelTask;
   NSDate *_generationStarted;
@@ -383,8 +399,10 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   bool _loaded, _hasDraft, _forceBuiltinOnce;
   NSURL *_lastMIDIURL;
   BOOL _auditioningRevised;
+  BOOL _capturePresentationPending;
 #if defined(MERLAI_UI_TESTING)
   BOOL _useTestCapture;
+  NSUInteger _testCaptureReads, _testPhraseReads;
   CaptureInfo _testCapture;
   Phrase _testCapturedPhrase;
   NSUInteger _testSourceRefreshes;
@@ -700,12 +718,11 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _editorRevisedButton.enabled = _editorApplyButton.enabled = NO;
     _auditioningRevised = NO; [self updateAuditionButtons];
     self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    __weak MerlaiPhrasePanel *weak = self;
-    _timer = [NSTimer scheduledTimerWithTimeInterval:.25 repeats:YES
-      block:^(NSTimer *t) { [weak poll]; }];
-    _timer.tolerance = .08;
+    [self startPollingWithInterval:.25];
+#if !defined(MERLAI_UI_TESTING)
     [self refreshProviders:nil];
     [self refreshCloudQuota:nil];
+#endif
   }
   return self;
 }
@@ -893,7 +910,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   [self setExportEnabled:YES confirmed:NO];
 }
 - (void)undoManualEdit:(id)sender { [_editorRoll undoCandidate]; }
-- (void)dealloc { [_timer invalidate]; [_generationTimer invalidate]; [_modelTask terminate]; }
+- (void)dealloc { [_generationTimer invalidate]; [_modelTask terminate]; }
 - (void)renameSource:(id)sender {
   merlai_link_rename(_instanceId, _sourceName.stringValue.UTF8String);
   _sourcesSignature = 0;
@@ -925,14 +942,14 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 }
 - (OSStatus)readCaptureInfo:(CaptureInfo *)info {
 #if defined(MERLAI_UI_TESTING)
-  if (_useTestCapture) { *info = _testCapture; return noErr; }
+  if (_useTestCapture) { ++_testCaptureReads; *info = _testCapture; return noErr; }
 #endif
   UInt32 size = sizeof(*info);
   return AudioUnitGetProperty(_unit, CaptureProgress, 0, 0, info, &size);
 }
 - (OSStatus)readCapturedPhrase:(Phrase *)phrase {
 #if defined(MERLAI_UI_TESTING)
-  if (_useTestCapture) { *phrase = _testCapturedPhrase; return noErr; }
+  if (_useTestCapture) { ++_testPhraseReads; *phrase = _testCapturedPhrase; return noErr; }
 #endif
   UInt32 size = sizeof(*phrase);
   return AudioUnitGetProperty(_unit, ReadPhrase, 0, 0, phrase, &size);
@@ -941,9 +958,14 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   // Capture is independent from text entry. Keep progress and completion
   // flowing while an IME owns the first responder, but defer rebuilding the
   // source menu until editing ends.
-  if (!MerlaiIsEditingTextInView(self)) [self refreshSources];
+  MerlaiUITiming timing("generator.poll");
+  [self presentCapturedPhrase];
+  if (self.presentationVisible && !MerlaiIsEditingTextInView(self)) [self refreshSources];
   CaptureInfo info{};
-  if ([self readCaptureInfo:&info] != noErr) return;
+  if ([self readCaptureInfo:&info] != noErr) { self.capturePending = NO; return; }
+  self.capturePending = info.state == Armed || info.state == Capturing ||
+    (info.state == Ready && !_loaded);
+  if (!self.presentationVisible && info.state != Ready) return;
   if (info.state == Capturing && info.end > info.start) {
     _progress.doubleValue = std::clamp(
       (info.position - info.start) / (info.end - info.start), 0., 1.);
@@ -958,28 +980,16 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     if ([self readCapturedPhrase:&_original] == noErr) {
       UInt32 originalMode = 0;
       AudioUnitSetProperty(_unit, PlaybackMode, 0, 0, &originalMode, sizeof(originalMode));
-      ++_generationRevision; _generateButton.enabled = YES; _hasDraft = false;
-      _current = _original; _loaded = true; _progress.doubleValue = 1;
-      [self clearCandidates];
+      ++_generationRevision; _hasDraft = false;
+      _current = _original; _loaded = true;
       _loadedSourceId = _instanceId; _loadedSourceRevision = 0;
       _loadedSourceName = _sourceName.stringValue; _loadedSourceKind = @"MIDI";
-      _captureSummary.stringValue = [NSString stringWithFormat:
-        @"%@ → %@  •  %u音を取り込み済み", BeatLabel(_original.start),
-        BeatLabel(_original.end), _original.count];
-      _activeSource.stringValue = [NSString stringWithFormat:@"使用中: %@ [MIDI]・%@・このトラック",
-        _loadedSourceName, PhraseSummary(_original)];
-      [_roll setOriginal:_original]; [_roll setProposal:_original visible:NO];
-      [_editorRoll setOriginal:_original]; [_editorRoll setProposal:_original visible:NO];
       merlai_link_rename(_instanceId, _sourceName.stringValue.UTF8String);
       merlai_link_publish(_instanceId, _original);
       _sourcesSignature = 0;
-      _plan.enabled = _originalButton.enabled = YES;
-      _revisedButton.enabled = _undoButton.enabled = _apply.enabled = NO;
-      _editorRevisedButton.enabled = _editorApplyButton.enabled = NO;
-      [self setExportEnabled:NO confirmed:NO];
-      _auditioningRevised = NO; [self updateAuditionButtons];
-      _message.stringValue =
-        @"取り込み完了。青い原案を確認し、変更指示を書いて「変更内容を確認」を押してください。";
+      _capturePresentationPending = YES;
+      self.capturePending = NO;
+      [self presentCapturedPhrase];
     }
   } else if (info.state == Failed) {
     _progress.doubleValue = 0;
@@ -987,6 +997,27 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _message.stringValue =
       @"サイクル範囲とリージョン内のノートを確認し、もう一度取り込んでください。";
   }
+}
+- (void)presentCapturedPhrase {
+  if (!self.presentationVisible || !_capturePresentationPending) return;
+  _capturePresentationPending = NO;
+  _generateButton.enabled = YES;
+  _progress.doubleValue = 1;
+  [self clearCandidates];
+  _captureSummary.stringValue = [NSString stringWithFormat:
+    @"%@ → %@  •  %u音を取り込み済み", BeatLabel(_original.start),
+    BeatLabel(_original.end), _original.count];
+  _activeSource.stringValue = [NSString stringWithFormat:@"使用中: %@ [MIDI]・%@・このトラック",
+    _loadedSourceName, PhraseSummary(_original)];
+  [_roll setOriginal:_original]; [_roll setProposal:_original visible:NO];
+  [_editorRoll setOriginal:_original]; [_editorRoll setProposal:_original visible:NO];
+  _plan.enabled = _originalButton.enabled = YES;
+  _revisedButton.enabled = _undoButton.enabled = _apply.enabled = NO;
+  _editorRevisedButton.enabled = _editorApplyButton.enabled = NO;
+  [self setExportEnabled:NO confirmed:NO];
+  _auditioningRevised = NO; [self updateAuditionButtons];
+  _message.stringValue =
+    @"取り込み完了。青い原案を確認し、変更指示を書いて「変更内容を確認」を押してください。";
 }
 - (void)loadSource:(id)sender {
   NSDictionary *represented = _sourcePopup.selectedItem.representedObject;
@@ -1028,6 +1059,8 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   UInt32 value = 1;
   if (AudioUnitSetProperty(_unit, Arm, 0, 0, &value, sizeof(value)) == noErr) {
     ++_generationRevision; _generateButton.enabled = YES;
+    _capturePresentationPending = NO;
+    self.capturePending = YES;
     _loaded = false; _hasDraft = false; _undo.clear(); [_roll clear]; [_editorRoll clear];
     [self clearCandidates];
     _loadedSourceId = _loadedSourceRevision = 0; _loadedSourceName = nil; _loadedSourceKind = nil;
@@ -1172,19 +1205,27 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 - (void)setGenerationStage:(NSString *)stage message:(NSString *)message {
   _generationStage = message.length ? message : stage;
   if (!_generationStarted) _generationStarted = [NSDate date];
+  if (!self.presentationVisible) return;
   NSTimeInterval elapsed = -[_generationStarted timeIntervalSinceNow];
   _message.stringValue = [NSString stringWithFormat:@"%@（%.1f秒）", _generationStage, elapsed];
 }
 - (void)startGenerationProgress {
   _generationStarted = [NSDate date]; _generationStage = @"MIDIと指示を準備しています";
   _cancelButton.hidden = NO; _builtinButton.hidden = YES;
-  [_generationTimer invalidate];
+  [self presentationVisibilityChanged];
+}
+- (void)presentationVisibilityChanged {
+  [_generationTimer invalidate]; _generationTimer = nil;
+  if (!self.presentationVisible || !_generationStarted) return;
+  [self setGenerationStage:@"generating" message:_generationStage];
   __weak MerlaiPhrasePanel *weakSelf = self;
-  _generationTimer = [NSTimer scheduledTimerWithTimeInterval:.25 repeats:YES block:^(NSTimer *timer) {
+  _generationTimer = [NSTimer timerWithTimeInterval:.25 repeats:YES block:^(NSTimer *timer) {
     MerlaiPhrasePanel *panel = weakSelf;
     if (panel && panel->_generationStarted)
       [panel setGenerationStage:@"generating" message:panel->_generationStage];
   }];
+  _generationTimer.tolerance = .08;
+  [NSRunLoop.mainRunLoop addTimer:_generationTimer forMode:NSRunLoopCommonModes];
 }
 - (void)stopGenerationProgress {
   [_generationTimer invalidate]; _generationTimer = nil; _generationStarted = nil;
@@ -1608,6 +1649,8 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 - (BOOL)isEditingTextForTesting { return MerlaiIsEditingTextInView(self); }
 - (void)setCaptureInfoForTesting:(const CaptureInfo &)info phrase:(const Phrase &)phrase {
   _useTestCapture = YES; _testCapture = info; _testCapturedPhrase = phrase;
+  if (info.state == Armed) { _loaded = false; _capturePresentationPending = NO; }
+  if (info.state == Armed || info.state == Capturing) self.capturePending = YES;
 }
 - (void)pollForTesting { [self poll]; }
 - (BOOL)isLoadedForTesting { return _loaded; }
@@ -1635,6 +1678,10 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 @end
 
 #if defined(MERLAI_UI_TESTING)
+extern "C" void merlai_ui_test_generation_progress(NSView *view, BOOL active) {
+  if (active) [(MerlaiPhrasePanel *)view startGenerationProgress];
+  else [(MerlaiPhrasePanel *)view stopGenerationProgress];
+}
 extern "C" NSView *merlai_ui_test_create(void) {
   return [[MerlaiPhrasePanel alloc] initWithUnit:nullptr];
 }
