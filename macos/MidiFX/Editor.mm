@@ -370,6 +370,9 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSTextView *_assistantMessage;
   NSTextField *_sourceName;
   NSTextField *_endpointField;
+  MerlaiPopUpButton *_effortPopup;
+  NSMutableDictionary *_modelSelections;
+  NSString *_selectedProviderId;
   MerlaiPopUpButton *_sourcePopup, *_purposePopup, *_keyScalePopup, *_providerPopup, *_modelPopup;
   NSButton *_plan, *_generateButton, *_apply, *_originalButton, *_revisedButton, *_undoButton,
     *_builtinButton;
@@ -495,9 +498,15 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     [_generationView addSubview:_providerPopup];
     _modelPopup = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(242, 460, 170, 27)];
     _modelPopup.accessibilityIdentifier = @"merlai.model";
+    _modelPopup.target = self; _modelPopup.action = @selector(modelChanged:);
     [_modelPopup addItemWithTitle:@"自動"];
     [_generationView addSubview:_modelPopup];
-    _endpointField = [[MerlaiTextField alloc] initWithFrame:NSMakeRect(420, 460, 180, 27)];
+    _effortPopup = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(420, 460, 180, 27)];
+    _effortPopup.accessibilityIdentifier = @"merlai.reasoning-effort";
+    _effortPopup.accessibilityLabel = @"推論の強さ";
+    [_effortPopup addItemWithTitle:@"推論: 既定"]; _effortPopup.enabled = NO;
+    [_generationView addSubview:_effortPopup];
+    _endpointField = [[MerlaiTextField alloc] initWithFrame:NSMakeRect(420, 433, 180, 27)];
     _endpointField.accessibilityIdentifier = @"merlai.endpoint";
     _endpointField.placeholderString = @"ローカル互換URL（任意）";
     _endpointField.stringValue = [[NSUserDefaults standardUserDefaults]
@@ -505,7 +514,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     [_generationView addSubview:_endpointField];
     [self button:@"再検出" action:@selector(refreshProviders:)
            frame:NSMakeRect(608, 460, 88, 27)];
-    _activeSource = [self label:@"使用中: 未読み込み" frame:NSMakeRect(16, 438, 680, 18)
+    _activeSource = [self label:@"使用中: 未読み込み" frame:NSMakeRect(16, 438, 396, 18)
                            size:11 bold:NO];
     _roll = [[MerlaiPianoRoll alloc] initWithFrame:NSMakeRect(16, 270, 680, 165)];
     _roll.wantsLayer = YES; _roll.layer.cornerRadius = 5;
@@ -1300,38 +1309,75 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     NSArray *providers = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
       MerlaiPhrasePanel *panel = weakSelf; if (!panel) return;
-      panel->_providers = [providers isKindOfClass:NSArray.class] ? providers : @[];
-      [panel->_providerPopup removeAllItems];
-      [panel->_providerPopup addItemWithTitle:@"内蔵ルール"];
-      for (NSDictionary *provider in panel->_providers) {
-        NSString *state = [provider[@"available"] boolValue] ? @"" : @"（利用不可）";
-        NSString *location = [provider[@"locality"] isEqual:@"local"] ? @"ローカル" : @"クラウド";
-        [panel->_providerPopup addItemWithTitle:[NSString stringWithFormat:@"%@ [%@]%@",
-          provider[@"displayName"], location, state]];
-        panel->_providerPopup.lastItem.representedObject = provider;
-      }
-      panel->_providerPopup.enabled = YES;
-      [panel providerChanged:nil];
-      if (error.length) panel->_message.stringValue = error;
+      [panel setProviders:providers error:error];
     });
   });
 }
+- (void)setProviders:(NSArray *)providers error:(NSString *)error {
+  _providers = [providers isKindOfClass:NSArray.class] ? providers : @[];
+  [_providerPopup removeAllItems];
+  [_providerPopup addItemWithTitle:@"内蔵ルール"];
+  for (NSDictionary *provider in _providers) {
+    NSString *state = [provider[@"available"] boolValue] ? @"" : @"（利用不可）";
+    NSString *location = [provider[@"locality"] isEqual:@"local"] ? @"ローカル" : @"クラウド";
+    [_providerPopup addItemWithTitle:[NSString stringWithFormat:@"%@ [%@]%@",
+      provider[@"displayName"], location, state]];
+    _providerPopup.lastItem.representedObject = provider;
+    if ([provider[@"id"] isEqual:_selectedProviderId])
+      [_providerPopup selectItem:_providerPopup.lastItem];
+  }
+  _providerPopup.enabled = YES;
+  [self providerChanged:nil];
+  if (error.length) _message.stringValue = error;
+}
+- (void)rememberModelSelection {
+  if (!_modelSelections) _modelSelections = [NSMutableDictionary dictionary];
+  if (_selectedProviderId) _modelSelections[_selectedProviderId] = @{
+    @"model": _modelPopup.selectedItem.representedObject ?: @"",
+    @"effort": _effortPopup.selectedItem.representedObject ?: @""};
+}
 - (void)providerChanged:(id)sender {
-  [_modelPopup removeAllItems];
+  [self rememberModelSelection];
   NSDictionary *provider = _providerPopup.selectedItem.representedObject;
-  if (!provider) { [_modelPopup addItemWithTitle:@"自動"]; _modelPopup.enabled = NO; return; }
-  NSArray *models = provider[@"models"];
-  if (models.count) {
-    for (NSDictionary *model in models) {
-      [_modelPopup addItemWithTitle:model[@"displayName"] ?: model[@"id"]];
-      _modelPopup.lastItem.representedObject = model[@"id"];
-    }
-  } else {
-    [_modelPopup addItemWithTitle:@"既定モデル"];
+  _selectedProviderId = provider[@"id"];
+  NSDictionary *saved = _modelSelections[_selectedProviderId ?: @""];
+  [_modelPopup removeAllItems];
+  BOOL codex = [_selectedProviderId isEqual:@"codex"];
+  if (!provider || codex || ![provider[@"models"] count]) {
+    [_modelPopup addItemWithTitle:codex ? @"Codexの既定" : provider ? @"既定モデル" : @"自動"];
     _modelPopup.lastItem.representedObject = @"";
   }
+  for (NSDictionary *model in provider[@"models"]) {
+    [_modelPopup addItemWithTitle:model[@"displayName"] ?: model[@"id"]];
+    _modelPopup.lastItem.representedObject = model[@"id"];
+    if ([model[@"id"] isEqual:saved[@"model"]]) [_modelPopup selectItem:_modelPopup.lastItem];
+  }
   _modelPopup.enabled = [provider[@"available"] boolValue];
+  [self modelChanged:nil];
+  for (NSMenuItem *item in _effortPopup.itemArray)
+    if ([item.representedObject isEqual:saved[@"effort"]]) [_effortPopup selectItem:item];
   _message.stringValue = provider[@"detail"] ?: @"モデル提供元を選択しました。";
+}
+- (void)modelChanged:(id)sender {
+  NSString *previous = _effortPopup.selectedItem.representedObject;
+  [_effortPopup removeAllItems];
+  [_effortPopup addItemWithTitle:@"推論: 既定"];
+  _effortPopup.lastItem.representedObject = @"";
+  NSDictionary *provider = _providerPopup.selectedItem.representedObject;
+  if ([provider[@"id"] isEqual:@"codex"]) {
+    for (NSDictionary *model in provider[@"models"]) {
+      if (![model[@"id"] isEqual:_modelPopup.selectedItem.representedObject]) continue;
+      NSString *defaultEffort = model[@"defaultReasoningEffort"];
+      if ([defaultEffort isKindOfClass:NSString.class])
+        _effortPopup.lastItem.title = [NSString stringWithFormat:@"推論: 既定 (%@)", defaultEffort];
+      for (NSString *effort in model[@"supportedReasoningEfforts"]) {
+        [_effortPopup addItemWithTitle:[@"推論: " stringByAppendingString:effort]];
+        _effortPopup.lastItem.representedObject = effort;
+        if (sender && [effort isEqual:previous]) [_effortPopup selectItem:_effortPopup.lastItem];
+      }
+    }
+  }
+  _effortPopup.enabled = _effortPopup.numberOfItems > 1 && _modelPopup.enabled;
 }
 - (NSDictionary *)generationRequestFor:(const Phrase &)input
                                 purpose:(uint32_t)purpose {
@@ -1356,6 +1402,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   return @{
     @"providerId": provider[@"id"] ?: @"",
     @"model": model,
+    @"reasoningEffort": [_selectedProviderId isEqual:@"codex"] ? (_effortPopup.selectedItem.representedObject ?: @"") : @"",
     @"endpoint": _endpointField.stringValue ?: @"",
     @"payload": @{
       @"version": @2,
@@ -1678,6 +1725,13 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 @end
 
 #if defined(MERLAI_UI_TESTING)
+extern "C" void merlai_ui_test_providers(NSView *view, NSArray *providers) {
+  [(MerlaiPhrasePanel *)view setProviders:providers error:nil];
+}
+extern "C" NSDictionary *merlai_ui_test_request(NSView *view) {
+  Phrase phrase{}; phrase.end = 4;
+  return [(MerlaiPhrasePanel *)view generationRequestFor:phrase purpose:0];
+}
 extern "C" void merlai_ui_test_generation_progress(NSView *view, BOOL active) {
   if (active) [(MerlaiPhrasePanel *)view startGenerationProgress];
   else [(MerlaiPhrasePanel *)view stopGenerationProgress];

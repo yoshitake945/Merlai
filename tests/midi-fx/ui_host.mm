@@ -7,6 +7,8 @@
 #include "polling_lifecycle.h"
 
 extern "C" NSView *merlai_ui_test_create(void);
+extern "C" void merlai_ui_test_providers(NSView *, NSArray *);
+extern "C" NSDictionary *merlai_ui_test_request(NSView *);
 extern "C" void merlai_ui_test_generation_progress(NSView *, BOOL);
 extern "C" void merlai_ui_test_load_phrase(NSView *, const Phrase *);
 extern "C" uint32_t merlai_ui_test_draft_count(NSView *);
@@ -293,6 +295,31 @@ int main() {
     merlai_ui_test_load_phrase(panel, &phrase);
     assert(merlai_ui_test_candidate_count(panel) == 0);
     assert(newestCandidate.hidden && oldestCandidate.hidden);
+    NSArray *catalog = @[@{@"id": @"codex", @"displayName": @"Codex", @"available": @YES,
+      @"models": @[@{@"id": @"model-a", @"displayName": @"Model A",
+        @"supportedReasoningEfforts": @[@"low", @"high"], @"defaultReasoningEffort": @"low"},
+        @{@"id": @"model-b", @"displayName": @"Model B", @"supportedReasoningEfforts": @[@"medium"]}]}];
+    auto *provider = (NSPopUpButton *)find(panel, @"merlai.provider");
+    auto *model = (NSPopUpButton *)find(panel, @"merlai.model");
+    auto *effort = (NSPopUpButton *)find(panel, @"merlai.reasoning-effort");
+    merlai_ui_test_providers(panel, catalog);
+    [provider selectItemAtIndex:1]; [provider sendAction:provider.action to:provider.target];
+    assert(model.numberOfItems == 3 && !effort.enabled);
+    [model selectItemAtIndex:1]; [model sendAction:model.action to:model.target];
+    assert(effort.numberOfItems == 3 && effort.enabled);
+    [effort selectItemAtIndex:2];
+    NSDictionary *request = merlai_ui_test_request(panel);
+    assert([request[@"model"] isEqual:@"model-a"] && [request[@"reasoningEffort"] isEqual:@"high"]);
+    merlai_ui_test_providers(panel, catalog);
+    assert([model.selectedItem.representedObject isEqual:@"model-a"]);
+    assert([effort.selectedItem.representedObject isEqual:@"high"]);
+    [model selectItemAtIndex:2]; [model sendAction:model.action to:model.target];
+    assert([effort.selectedItem.representedObject isEqual:@""] && effort.numberOfItems == 2);
+    [model selectItemAtIndex:0]; [model sendAction:model.action to:model.target];
+    assert(!effort.enabled && [merlai_ui_test_request(panel)[@"model"] isEqual:@""]);
+    merlai_ui_test_providers(panel, @[@{@"id": @"codex", @"available": @YES, @"displayName": @"Codex", @"models": @[]}]);
+    assert(model.numberOfItems == 1 && model.enabled && !effort.enabled);
+
     // Hidden generation keeps its start time, but owns no elapsed-time timer.
     auto *pollingView = (MerlaiPollingView *)panel;
     merlai_ui_test_generation_progress(panel, YES);

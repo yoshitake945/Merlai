@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 var activeProviderProcess: Process?
 signal(SIGTERM, SIG_IGN)
@@ -14,7 +15,12 @@ struct Failure: LocalizedError {
   var errorDescription: String? { message }
 }
 
-struct Model: Codable { let id: String; let displayName: String }
+struct Model: Codable {
+  let id: String
+  let displayName: String
+  var supportedReasoningEfforts: [String] = []
+  var defaultReasoningEffort: String? = nil
+}
 struct Provider: Codable {
   let id: String
   let displayName: String
@@ -58,6 +64,7 @@ struct GenerationPayload: Codable {
 }
 struct GenerateRequest: Codable {
   let providerId, model: String
+  var reasoningEffort: String? = nil
   let endpoint: String?
   let payload: GenerationPayload
 }
@@ -109,66 +116,100 @@ func normalizedCodexRateLimits(_ response: [String: Any]) throws -> CloudRateLim
     creditsBalance: credits?["balance"] as? String)
 }
 
-func codexRateLimits() throws -> CloudRateLimits {
-  guard let path = executable("codex") else { throw Failure(message: "codex が見つかりません") }
-  let process = Process()
+// A bounded stdio exchange; poll/read avoids availableData blocking past the deadline.
+func codexRPC(_ method: String, params: [String: Any], pathOverride: String? = nil, timeout: Double = 10) throws -> [String: Any] {
+  guard let path = pathOverride ?? executable("codex") else { throw Failure(message: "codex が見つかりません") }
+  let process = Process(), input = Pipe(), output = Pipe()
   process.executableURL = URL(fileURLWithPath: path)
   process.arguments = ["app-server", "--stdio"]
-  let input = Pipe(), output = Pipe()
-  let errorURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-  FileManager.default.createFile(atPath: errorURL.path, contents: nil)
-  defer { try? FileManager.default.removeItem(at: errorURL) }
-  let stderr = try FileHandle(forWritingTo: errorURL)
-  defer { try? stderr.close() }
-  process.standardInput = input
-  process.standardOutput = output
-  process.standardError = stderr
+  process.standardInput = input; process.standardOutput = output
+  process.standardError = FileHandle.nullDevice
   try process.run()
-  let initialize: [String: Any] = [
-    "id": 1, "method": "initialize",
-    "params": [
-      "clientInfo": ["name": "merlai", "title": "Merlai", "version": "0.1"],
-      "capabilities": ["experimentalApi": true, "requestAttestation": false],
-    ],
-  ]
-  func write(_ object: [String: Any]) throws {
-    var data = try JSONSerialization.data(withJSONObject: object)
-    data.append(0x0a)
-    input.fileHandleForWriting.write(data)
+  defer {
+    try? input.fileHandleForWriting.close()
+    if process.isRunning { process.terminate() }
+    let stop = ProcessInfo.processInfo.systemUptime + 0.5
+    while process.isRunning && ProcessInfo.processInfo.systemUptime < stop { usleep(10_000) }
+    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+    process.waitUntilExit()
+    try? output.fileHandleForReading.close()
   }
-  try write(initialize)
-  let deadline = Date().addingTimeInterval(10)
-  var buffer = Data()
-  var requested = false
-  var result: CloudRateLimits?
-  while result == nil && process.isRunning && Date() < deadline {
-    let chunk = output.fileHandleForReading.availableData
-    if chunk.isEmpty { break }
-    buffer.append(chunk)
-    while let newline = buffer.firstIndex(of: 0x0a) {
-      let line = buffer.prefix(upTo: newline)
-      buffer.removeSubrange(...newline)
+  func write(_ value: [String: Any]) throws {
+    var data = try JSONSerialization.data(withJSONObject: value); data.append(10)
+    try input.fileHandleForWriting.write(contentsOf: data)
+  }
+  try write(["id": 1, "method": "initialize", "params": [
+    "clientInfo": ["name": "merlai", "version": "0.1"],
+    "capabilities": ["experimentalApi": true, "requestAttestation": false]]])
+  let deadline = ProcessInfo.processInfo.systemUptime + timeout
+  var buffer = Data(), requested = false
+  while ProcessInfo.processInfo.systemUptime < deadline {
+    var descriptor = pollfd(fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+    let ready = poll(&descriptor, 1, 100)
+    if ready < 0 { if errno == EINTR { continue }; break }
+    if ready == 0 { continue }
+    var bytes = [UInt8](repeating: 0, count: 8192)
+    let count = Darwin.read(descriptor.fd, &bytes, bytes.count)
+    if count <= 0 { break }
+    buffer.append(contentsOf: bytes.prefix(count))
+    if buffer.count > 8_000_000 { throw Failure(message: "Codex応答が大きすぎます") }
+    while let newline = buffer.firstIndex(of: 10) {
+      let line = Data(buffer.prefix(upTo: newline)); buffer.removeSubrange(...newline)
       guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-        let id = object["id"] as? NSNumber else { continue }
-      if id.intValue == 1 && !requested {
-        try write(["method": "initialized"])
-        try write(["id": 2, "method": "account/rateLimits/read",
-                   "params": ["excludeResetCreditDetails": true]])
-        requested = true
-      } else if id.intValue == 2, let response = object["result"] as? [String: Any] {
-        result = try normalizedCodexRateLimits(response)
+        let id = object["id"] as? Int else { continue }
+      if let error = object["error"] as? [String: Any] {
+        throw Failure(message: error["message"] as? String ?? "Codex RPC error")
       }
+      if id == 1 && !requested {
+        try write(["method": "initialized"])
+        try write(["id": 2, "method": method, "params": params]); requested = true
+      } else if id == 2, let result = object["result"] as? [String: Any] { return result }
     }
   }
-  input.fileHandleForWriting.closeFile()
-  if process.isRunning { process.terminate() }
-  guard let result else {
-    try? stderr.synchronize()
-    let diagnostic = (try? String(contentsOf: errorURL, encoding: .utf8)) ?? ""
-    throw Failure(message: diagnostic.isEmpty ? "Codexの利用枠取得がタイムアウトしました" :
-      diagnosticSummary(diagnostic))
+  throw Failure(message: "Codex応答を取得できませんでした（終了または10秒のタイムアウト）")
+}
+func codexRateLimits() throws -> CloudRateLimits {
+  try normalizedCodexRateLimits(codexRPC("account/rateLimits/read",
+    params: ["excludeResetCreditDetails": true]))
+}
+func normalizedCodexModels(_ entries: [[String: Any]]) -> [Model] {
+  entries.compactMap { entry in
+    guard entry["hidden"] as? Bool != true,
+      let id = entry["model"] as? String, !id.isEmpty else { return nil }
+    let efforts = (entry["supportedReasoningEfforts"] as? [[String: Any]] ?? [])
+      .compactMap { $0["reasoningEffort"] as? String }
+    return Model(id: id, displayName: entry["displayName"] as? String ?? id,
+      supportedReasoningEfforts: efforts, defaultReasoningEffort: entry["defaultReasoningEffort"] as? String)
   }
-  return result
+}
+func codexModels(fetch: ([String: Any]) throws -> [String: Any] = { try codexRPC("model/list", params: $0) }) throws -> [Model] {
+  var result: [Model] = [], cursor: String?, seen = Set<String>()
+  for _ in 0..<10 {
+    var params: [String: Any] = ["includeHidden": false, "limit": 100]
+    if let cursor { params["cursor"] = cursor }
+    let response = try fetch(params)
+    guard let entries = response["data"] as? [[String: Any]] else {
+      throw Failure(message: "Codexモデル一覧の形式が不正です")
+    }
+    for model in normalizedCodexModels(entries) where !result.contains(where: { $0.id == model.id }) {
+      result.append(model)
+    }
+    cursor = response["nextCursor"] as? String
+    guard let next = cursor, !next.isEmpty else { return result }
+    guard seen.insert(next).inserted else { break }
+  }
+  throw Failure(message: "Codexモデル一覧のページ取得を完了できませんでした")
+}
+func codexSelectionArguments(model: String, effort: String?) throws -> [String] {
+  var arguments: [String] = []
+  if !model.isEmpty { arguments += ["--model", model] }
+  if let effort, !effort.isEmpty {
+    guard !model.isEmpty, ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(effort) else {
+      throw Failure(message: "Codexの推論強度が不正です")
+    }
+    arguments += ["-c", "model_reasoning_effort=\"\(effort)\""]
+  }
+  return arguments
 }
 
 func executable(_ name: String) -> String? {
@@ -225,9 +266,17 @@ func localModels(_ endpoint: String) -> [Model] {
 func providers(manualEndpoint: String?) -> [Provider] {
   let codex = executable("codex")
   let claude = executable("claude")
+  var models: [Model] = []
+  var codexDetail = codex ?? "codex が見つかりません"
+  if codex != nil {
+    do {
+      models = try codexModels()
+      if models.isEmpty { codexDetail = "モデル一覧が空です。既定モデルを使用するか再検出してください。" }
+    } catch { codexDetail = "モデル一覧を取得できません: \(error.localizedDescription)。再検出してください。既定モデルは利用できます。" }
+  }
   var result = [
     Provider(id: "codex", displayName: "Codex CLI", kind: "cli", locality: "cloud",
-      available: codex != nil, models: [], detail: codex ?? "codex が見つかりません"),
+      available: codex != nil, models: models, detail: codexDetail),
     Provider(id: "claude", displayName: "Claude CLI", kind: "cli", locality: "cloud",
       available: claude != nil, models: [], detail: claude ?? "claude が見つかりません"),
   ]
@@ -324,6 +373,40 @@ func validateStrictSchema(_ value: Any) -> Bool {
 }
 
 func selfTest() throws {
+  let models = normalizedCodexModels([
+    ["id": "catalog-id", "model": "wire-model", "displayName": "Model", "defaultReasoningEffort": "low",
+     "supportedReasoningEfforts": [["reasoningEffort": "low"], ["reasoningEffort": "high"]]],
+    ["model": "hidden", "hidden": true]])
+  precondition(models.count == 1 && models[0].id == "wire-model")
+  precondition(models[0].supportedReasoningEfforts == ["low", "high"])
+  let selection = try codexSelectionArguments(model: "wire-model", effort: "high")
+  precondition(selection == ["--model", "wire-model", "-c", "model_reasoning_effort=\"high\""])
+  let defaults = try codexSelectionArguments(model: "", effort: nil)
+  precondition(defaults.isEmpty)
+  var page = 0
+  let paged = try codexModels { params in
+    page += 1
+    if page == 1 { return ["data": [["model": "a"]], "nextCursor": "next"] }
+    precondition(params["cursor"] as? String == "next")
+    return ["data": [["model": "a"], ["model": "b"]]]
+  }
+  precondition(paged.map(\.id) == ["a", "b"] && page == 2)
+  let empty = try codexModels { _ in ["data": []] }
+  precondition(empty.isEmpty)
+  do {
+    _ = try codexModels { _ in ["data": [], "nextCursor": "repeat"] }
+    preconditionFailure("Repeated cursor must fail")
+  } catch {}
+  let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: fixture) }
+  try "#!/bin/sh\nwhile read line; do :; done\n".write(to: fixture, atomically: true, encoding: .utf8)
+  try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.path)
+  let start = ProcessInfo.processInfo.systemUptime
+  do {
+    _ = try codexRPC("model/list", params: [:], pathOverride: fixture.path, timeout: 0.15)
+    preconditionFailure("Silent server must time out")
+  } catch { precondition(ProcessInfo.processInfo.systemUptime - start < 2) }
+
   let value = try JSONSerialization.jsonObject(with: Data(schema.utf8))
   guard validateStrictSchema(value) else { throw Failure(message: "Model schema is not strict") }
   let response = try JSONDecoder().decode(GenerationResponse.self, from:
@@ -373,7 +456,7 @@ func generate(_ request: GenerateRequest, progress: ((String, String) -> Void)? 
     defer { try? FileManager.default.removeItem(at: outputURL) }
     var args = ["exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
       "--output-schema", schemaURL.path, "--output-last-message", outputURL.path]
-    if !request.model.isEmpty { args += ["--model", request.model] }
+    args += try codexSelectionArguments(model: request.model, effort: request.reasoningEffort)
     args.append("-")
     progress?("generating", "CodexがMIDI候補を生成しています")
     _ = try run(path, args, input: input)
