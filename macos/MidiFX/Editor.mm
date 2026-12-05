@@ -852,6 +852,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     ? [NSString stringWithFormat:@"候補#%@", _candidates[selectedIndex - 1][@"id"]]
     : @"原案";
   bool matchedCandidate[Capacity]{};
+  bool matchedBaseline[Capacity]{};
   uint32_t retained = 0;
   for (uint32_t i = 0; i < baseline.count; ++i) {
     for (uint32_t j = 0; j < candidate.count; ++j) {
@@ -859,7 +860,21 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       const Note &a = baseline.notes[i], &b = candidate.notes[j];
       if (a.pitch == b.pitch && a.channel == b.channel &&
           std::abs(a.start - b.start) < .000001 && std::abs(a.end - b.end) < .000001) {
-        matchedCandidate[j] = true; ++retained; break;
+        matchedCandidate[j] = matchedBaseline[i] = true; ++retained; break;
+      }
+    }
+  }
+  // Reserve exact matches first. Infer time shifts only among remaining notes.
+  uint32_t moved = 0;
+  for (uint32_t i = 0; i < baseline.count; ++i) {
+    if (matchedBaseline[i]) continue;
+    const Note &a = baseline.notes[i];
+    for (uint32_t j = 0; j < candidate.count; ++j) {
+      if (matchedCandidate[j]) continue;
+      const Note &b = candidate.notes[j];
+      if (a.pitch == b.pitch && a.channel == b.channel &&
+          std::abs((a.end - a.start) - (b.end - b.start)) < .000001) {
+        matchedCandidate[j] = true; ++moved; break;
       }
     }
   }
@@ -869,9 +884,9 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   if (baseline.count) baselineVelocity /= baseline.count;
   if (candidate.count) candidateVelocity /= candidate.count;
   NSString *comparison = [NSString stringWithFormat:
-    @"候補比較 — %@と候補#%@: 維持 %u音・追加 %u音・削除 %u音。音域 %@ → %@。平均ベロシティ %+.0f。",
-    baselineName, selected[@"id"], retained, candidate.count - retained,
-    baseline.count - retained, PhraseSummary(baseline), PhraseSummary(candidate),
+    @"候補比較 — %@と候補#%@: 維持 %u音・移動 %u音・追加 %u音・削除 %u音。音域 %@ → %@。平均ベロシティ %+.0f。",
+    baselineName, selected[@"id"], retained, moved, candidate.count - retained - moved,
+    baseline.count - retained - moved, PhraseSummary(baseline), PhraseSummary(candidate),
     candidateVelocity - baselineVelocity];
   [self appendConversationRole:@"assistant" content:comparison];
   _message.stringValue = @"選択候補を前案とローカル比較しました。確定状態は変更していません。";
