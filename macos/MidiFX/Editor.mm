@@ -1,6 +1,7 @@
 #include "Phrase.h"
 #include "Link.h"
 #include "MidiFile.h"
+#import "UIPolling.h"
 #import <AudioUnit/AUCocoaUIView.h>
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -15,6 +16,10 @@
 
 @interface MerlaiButton : NSButton @end
 @implementation MerlaiButton
+- (BOOL)sendAction:(SEL)action to:(id)target {
+  MerlaiUITiming timing("click.handler");
+  return [super sendAction:action to:target];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 @end
 
@@ -25,6 +30,10 @@
 
 @interface MerlaiSegmentedControl : NSSegmentedControl @end
 @implementation MerlaiSegmentedControl
+- (BOOL)sendAction:(SEL)action to:(id)target {
+  MerlaiUITiming timing("click.handler");
+  return [super sendAction:action to:target];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 @end
 
@@ -101,6 +110,14 @@
 @property(nonatomic, weak) NSTextField *placeholderLabel;
 @end
 @implementation MerlaiPromptTextView
+- (BOOL)becomeFirstResponder {
+  MerlaiUITiming timing("focus.handler");
+  return [super becomeFirstResponder];
+}
+- (void)keyDown:(NSEvent *)event {
+  MerlaiUITiming timing("key.handler");
+  [super keyDown:event];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)setPlaceholderString:(NSString *)placeholderString {
   _placeholderString = [placeholderString copy];
@@ -344,7 +361,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 }
 @end
 
-@interface MerlaiPhrasePanel : NSView <MerlaiMIDIDragSource, NSTextViewDelegate> {
+@interface MerlaiPhrasePanel : MerlaiPollingView <MerlaiMIDIDragSource, NSTextViewDelegate> {
   AudioUnit _unit;
   Phrase _original, _current, _draft;
   std::vector<Phrase> _undo;
@@ -353,6 +370,9 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSTextView *_assistantMessage;
   NSTextField *_sourceName;
   NSTextField *_endpointField;
+  MerlaiPopUpButton *_effortPopup;
+  NSMutableDictionary *_modelSelections;
+  NSString *_selectedProviderId;
   MerlaiPopUpButton *_sourcePopup, *_purposePopup, *_keyScalePopup, *_providerPopup, *_modelPopup;
   NSButton *_plan, *_generateButton, *_apply, *_originalButton, *_revisedButton, *_undoButton,
     *_builtinButton;
@@ -363,7 +383,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   MerlaiPianoRoll *_roll, *_editorRoll;
   NSView *_generationView, *_editorView, *_assistantPanel;
   MerlaiSegmentedControl *_tabs;
-  NSTimer *_timer;
   NSTimer *_generationTimer;
   NSTask *_modelTask;
   NSDate *_generationStarted;
@@ -383,8 +402,10 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   bool _loaded, _hasDraft, _forceBuiltinOnce;
   NSURL *_lastMIDIURL;
   BOOL _auditioningRevised;
+  BOOL _capturePresentationPending;
 #if defined(MERLAI_UI_TESTING)
   BOOL _useTestCapture;
+  NSUInteger _testCaptureReads, _testPhraseReads;
   CaptureInfo _testCapture;
   Phrase _testCapturedPhrase;
   NSUInteger _testSourceRefreshes;
@@ -477,9 +498,15 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     [_generationView addSubview:_providerPopup];
     _modelPopup = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(242, 460, 170, 27)];
     _modelPopup.accessibilityIdentifier = @"merlai.model";
+    _modelPopup.target = self; _modelPopup.action = @selector(modelChanged:);
     [_modelPopup addItemWithTitle:@"自動"];
     [_generationView addSubview:_modelPopup];
-    _endpointField = [[MerlaiTextField alloc] initWithFrame:NSMakeRect(420, 460, 180, 27)];
+    _effortPopup = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(420, 460, 180, 27)];
+    _effortPopup.accessibilityIdentifier = @"merlai.reasoning-effort";
+    _effortPopup.accessibilityLabel = @"推論の強さ";
+    [_effortPopup addItemWithTitle:@"推論: 既定"]; _effortPopup.enabled = NO;
+    [_generationView addSubview:_effortPopup];
+    _endpointField = [[MerlaiTextField alloc] initWithFrame:NSMakeRect(420, 433, 180, 27)];
     _endpointField.accessibilityIdentifier = @"merlai.endpoint";
     _endpointField.placeholderString = @"ローカル互換URL（任意）";
     _endpointField.stringValue = [[NSUserDefaults standardUserDefaults]
@@ -487,7 +514,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     [_generationView addSubview:_endpointField];
     [self button:@"再検出" action:@selector(refreshProviders:)
            frame:NSMakeRect(608, 460, 88, 27)];
-    _activeSource = [self label:@"使用中: 未読み込み" frame:NSMakeRect(16, 438, 680, 18)
+    _activeSource = [self label:@"使用中: 未読み込み" frame:NSMakeRect(16, 438, 396, 18)
                            size:11 bold:NO];
     _roll = [[MerlaiPianoRoll alloc] initWithFrame:NSMakeRect(16, 270, 680, 165)];
     _roll.wantsLayer = YES; _roll.layer.cornerRadius = 5;
@@ -700,12 +727,11 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _editorRevisedButton.enabled = _editorApplyButton.enabled = NO;
     _auditioningRevised = NO; [self updateAuditionButtons];
     self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    __weak MerlaiPhrasePanel *weak = self;
-    _timer = [NSTimer scheduledTimerWithTimeInterval:.25 repeats:YES
-      block:^(NSTimer *t) { [weak poll]; }];
-    _timer.tolerance = .08;
+    [self startPollingWithInterval:.25];
+#if !defined(MERLAI_UI_TESTING)
     [self refreshProviders:nil];
     [self refreshCloudQuota:nil];
+#endif
   }
   return self;
 }
@@ -893,7 +919,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   [self setExportEnabled:YES confirmed:NO];
 }
 - (void)undoManualEdit:(id)sender { [_editorRoll undoCandidate]; }
-- (void)dealloc { [_timer invalidate]; [_generationTimer invalidate]; [_modelTask terminate]; }
+- (void)dealloc { [_generationTimer invalidate]; [_modelTask terminate]; }
 - (void)renameSource:(id)sender {
   merlai_link_rename(_instanceId, _sourceName.stringValue.UTF8String);
   _sourcesSignature = 0;
@@ -925,14 +951,14 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 }
 - (OSStatus)readCaptureInfo:(CaptureInfo *)info {
 #if defined(MERLAI_UI_TESTING)
-  if (_useTestCapture) { *info = _testCapture; return noErr; }
+  if (_useTestCapture) { ++_testCaptureReads; *info = _testCapture; return noErr; }
 #endif
   UInt32 size = sizeof(*info);
   return AudioUnitGetProperty(_unit, CaptureProgress, 0, 0, info, &size);
 }
 - (OSStatus)readCapturedPhrase:(Phrase *)phrase {
 #if defined(MERLAI_UI_TESTING)
-  if (_useTestCapture) { *phrase = _testCapturedPhrase; return noErr; }
+  if (_useTestCapture) { ++_testPhraseReads; *phrase = _testCapturedPhrase; return noErr; }
 #endif
   UInt32 size = sizeof(*phrase);
   return AudioUnitGetProperty(_unit, ReadPhrase, 0, 0, phrase, &size);
@@ -941,9 +967,14 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   // Capture is independent from text entry. Keep progress and completion
   // flowing while an IME owns the first responder, but defer rebuilding the
   // source menu until editing ends.
-  if (!MerlaiIsEditingTextInView(self)) [self refreshSources];
+  MerlaiUITiming timing("generator.poll");
+  [self presentCapturedPhrase];
+  if (self.presentationVisible && !MerlaiIsEditingTextInView(self)) [self refreshSources];
   CaptureInfo info{};
-  if ([self readCaptureInfo:&info] != noErr) return;
+  if ([self readCaptureInfo:&info] != noErr) { self.capturePending = NO; return; }
+  self.capturePending = info.state == Armed || info.state == Capturing ||
+    (info.state == Ready && !_loaded);
+  if (!self.presentationVisible && info.state != Ready) return;
   if (info.state == Capturing && info.end > info.start) {
     _progress.doubleValue = std::clamp(
       (info.position - info.start) / (info.end - info.start), 0., 1.);
@@ -958,28 +989,16 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     if ([self readCapturedPhrase:&_original] == noErr) {
       UInt32 originalMode = 0;
       AudioUnitSetProperty(_unit, PlaybackMode, 0, 0, &originalMode, sizeof(originalMode));
-      ++_generationRevision; _generateButton.enabled = YES; _hasDraft = false;
-      _current = _original; _loaded = true; _progress.doubleValue = 1;
-      [self clearCandidates];
+      ++_generationRevision; _hasDraft = false;
+      _current = _original; _loaded = true;
       _loadedSourceId = _instanceId; _loadedSourceRevision = 0;
       _loadedSourceName = _sourceName.stringValue; _loadedSourceKind = @"MIDI";
-      _captureSummary.stringValue = [NSString stringWithFormat:
-        @"%@ → %@  •  %u音を取り込み済み", BeatLabel(_original.start),
-        BeatLabel(_original.end), _original.count];
-      _activeSource.stringValue = [NSString stringWithFormat:@"使用中: %@ [MIDI]・%@・このトラック",
-        _loadedSourceName, PhraseSummary(_original)];
-      [_roll setOriginal:_original]; [_roll setProposal:_original visible:NO];
-      [_editorRoll setOriginal:_original]; [_editorRoll setProposal:_original visible:NO];
       merlai_link_rename(_instanceId, _sourceName.stringValue.UTF8String);
       merlai_link_publish(_instanceId, _original);
       _sourcesSignature = 0;
-      _plan.enabled = _originalButton.enabled = YES;
-      _revisedButton.enabled = _undoButton.enabled = _apply.enabled = NO;
-      _editorRevisedButton.enabled = _editorApplyButton.enabled = NO;
-      [self setExportEnabled:NO confirmed:NO];
-      _auditioningRevised = NO; [self updateAuditionButtons];
-      _message.stringValue =
-        @"取り込み完了。青い原案を確認し、変更指示を書いて「変更内容を確認」を押してください。";
+      _capturePresentationPending = YES;
+      self.capturePending = NO;
+      [self presentCapturedPhrase];
     }
   } else if (info.state == Failed) {
     _progress.doubleValue = 0;
@@ -987,6 +1006,27 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _message.stringValue =
       @"サイクル範囲とリージョン内のノートを確認し、もう一度取り込んでください。";
   }
+}
+- (void)presentCapturedPhrase {
+  if (!self.presentationVisible || !_capturePresentationPending) return;
+  _capturePresentationPending = NO;
+  _generateButton.enabled = YES;
+  _progress.doubleValue = 1;
+  [self clearCandidates];
+  _captureSummary.stringValue = [NSString stringWithFormat:
+    @"%@ → %@  •  %u音を取り込み済み", BeatLabel(_original.start),
+    BeatLabel(_original.end), _original.count];
+  _activeSource.stringValue = [NSString stringWithFormat:@"使用中: %@ [MIDI]・%@・このトラック",
+    _loadedSourceName, PhraseSummary(_original)];
+  [_roll setOriginal:_original]; [_roll setProposal:_original visible:NO];
+  [_editorRoll setOriginal:_original]; [_editorRoll setProposal:_original visible:NO];
+  _plan.enabled = _originalButton.enabled = YES;
+  _revisedButton.enabled = _undoButton.enabled = _apply.enabled = NO;
+  _editorRevisedButton.enabled = _editorApplyButton.enabled = NO;
+  [self setExportEnabled:NO confirmed:NO];
+  _auditioningRevised = NO; [self updateAuditionButtons];
+  _message.stringValue =
+    @"取り込み完了。青い原案を確認し、変更指示を書いて「変更内容を確認」を押してください。";
 }
 - (void)loadSource:(id)sender {
   NSDictionary *represented = _sourcePopup.selectedItem.representedObject;
@@ -1028,6 +1068,8 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   UInt32 value = 1;
   if (AudioUnitSetProperty(_unit, Arm, 0, 0, &value, sizeof(value)) == noErr) {
     ++_generationRevision; _generateButton.enabled = YES;
+    _capturePresentationPending = NO;
+    self.capturePending = YES;
     _loaded = false; _hasDraft = false; _undo.clear(); [_roll clear]; [_editorRoll clear];
     [self clearCandidates];
     _loadedSourceId = _loadedSourceRevision = 0; _loadedSourceName = nil; _loadedSourceKind = nil;
@@ -1172,19 +1214,27 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 - (void)setGenerationStage:(NSString *)stage message:(NSString *)message {
   _generationStage = message.length ? message : stage;
   if (!_generationStarted) _generationStarted = [NSDate date];
+  if (!self.presentationVisible) return;
   NSTimeInterval elapsed = -[_generationStarted timeIntervalSinceNow];
   _message.stringValue = [NSString stringWithFormat:@"%@（%.1f秒）", _generationStage, elapsed];
 }
 - (void)startGenerationProgress {
   _generationStarted = [NSDate date]; _generationStage = @"MIDIと指示を準備しています";
   _cancelButton.hidden = NO; _builtinButton.hidden = YES;
-  [_generationTimer invalidate];
+  [self presentationVisibilityChanged];
+}
+- (void)presentationVisibilityChanged {
+  [_generationTimer invalidate]; _generationTimer = nil;
+  if (!self.presentationVisible || !_generationStarted) return;
+  [self setGenerationStage:@"generating" message:_generationStage];
   __weak MerlaiPhrasePanel *weakSelf = self;
-  _generationTimer = [NSTimer scheduledTimerWithTimeInterval:.25 repeats:YES block:^(NSTimer *timer) {
+  _generationTimer = [NSTimer timerWithTimeInterval:.25 repeats:YES block:^(NSTimer *timer) {
     MerlaiPhrasePanel *panel = weakSelf;
     if (panel && panel->_generationStarted)
       [panel setGenerationStage:@"generating" message:panel->_generationStage];
   }];
+  _generationTimer.tolerance = .08;
+  [NSRunLoop.mainRunLoop addTimer:_generationTimer forMode:NSRunLoopCommonModes];
 }
 - (void)stopGenerationProgress {
   [_generationTimer invalidate]; _generationTimer = nil; _generationStarted = nil;
@@ -1259,38 +1309,75 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     NSArray *providers = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
       MerlaiPhrasePanel *panel = weakSelf; if (!panel) return;
-      panel->_providers = [providers isKindOfClass:NSArray.class] ? providers : @[];
-      [panel->_providerPopup removeAllItems];
-      [panel->_providerPopup addItemWithTitle:@"内蔵ルール"];
-      for (NSDictionary *provider in panel->_providers) {
-        NSString *state = [provider[@"available"] boolValue] ? @"" : @"（利用不可）";
-        NSString *location = [provider[@"locality"] isEqual:@"local"] ? @"ローカル" : @"クラウド";
-        [panel->_providerPopup addItemWithTitle:[NSString stringWithFormat:@"%@ [%@]%@",
-          provider[@"displayName"], location, state]];
-        panel->_providerPopup.lastItem.representedObject = provider;
-      }
-      panel->_providerPopup.enabled = YES;
-      [panel providerChanged:nil];
-      if (error.length) panel->_message.stringValue = error;
+      [panel setProviders:providers error:error];
     });
   });
 }
+- (void)setProviders:(NSArray *)providers error:(NSString *)error {
+  _providers = [providers isKindOfClass:NSArray.class] ? providers : @[];
+  [_providerPopup removeAllItems];
+  [_providerPopup addItemWithTitle:@"内蔵ルール"];
+  for (NSDictionary *provider in _providers) {
+    NSString *state = [provider[@"available"] boolValue] ? @"" : @"（利用不可）";
+    NSString *location = [provider[@"locality"] isEqual:@"local"] ? @"ローカル" : @"クラウド";
+    [_providerPopup addItemWithTitle:[NSString stringWithFormat:@"%@ [%@]%@",
+      provider[@"displayName"], location, state]];
+    _providerPopup.lastItem.representedObject = provider;
+    if ([provider[@"id"] isEqual:_selectedProviderId])
+      [_providerPopup selectItem:_providerPopup.lastItem];
+  }
+  _providerPopup.enabled = YES;
+  [self providerChanged:nil];
+  if (error.length) _message.stringValue = error;
+}
+- (void)rememberModelSelection {
+  if (!_modelSelections) _modelSelections = [NSMutableDictionary dictionary];
+  if (_selectedProviderId) _modelSelections[_selectedProviderId] = @{
+    @"model": _modelPopup.selectedItem.representedObject ?: @"",
+    @"effort": _effortPopup.selectedItem.representedObject ?: @""};
+}
 - (void)providerChanged:(id)sender {
-  [_modelPopup removeAllItems];
+  [self rememberModelSelection];
   NSDictionary *provider = _providerPopup.selectedItem.representedObject;
-  if (!provider) { [_modelPopup addItemWithTitle:@"自動"]; _modelPopup.enabled = NO; return; }
-  NSArray *models = provider[@"models"];
-  if (models.count) {
-    for (NSDictionary *model in models) {
-      [_modelPopup addItemWithTitle:model[@"displayName"] ?: model[@"id"]];
-      _modelPopup.lastItem.representedObject = model[@"id"];
-    }
-  } else {
-    [_modelPopup addItemWithTitle:@"既定モデル"];
+  _selectedProviderId = provider[@"id"];
+  NSDictionary *saved = _modelSelections[_selectedProviderId ?: @""];
+  [_modelPopup removeAllItems];
+  BOOL codex = [_selectedProviderId isEqual:@"codex"];
+  if (!provider || codex || ![provider[@"models"] count]) {
+    [_modelPopup addItemWithTitle:codex ? @"Codexの既定" : provider ? @"既定モデル" : @"自動"];
     _modelPopup.lastItem.representedObject = @"";
   }
+  for (NSDictionary *model in provider[@"models"]) {
+    [_modelPopup addItemWithTitle:model[@"displayName"] ?: model[@"id"]];
+    _modelPopup.lastItem.representedObject = model[@"id"];
+    if ([model[@"id"] isEqual:saved[@"model"]]) [_modelPopup selectItem:_modelPopup.lastItem];
+  }
   _modelPopup.enabled = [provider[@"available"] boolValue];
+  [self modelChanged:nil];
+  for (NSMenuItem *item in _effortPopup.itemArray)
+    if ([item.representedObject isEqual:saved[@"effort"]]) [_effortPopup selectItem:item];
   _message.stringValue = provider[@"detail"] ?: @"モデル提供元を選択しました。";
+}
+- (void)modelChanged:(id)sender {
+  NSString *previous = _effortPopup.selectedItem.representedObject;
+  [_effortPopup removeAllItems];
+  [_effortPopup addItemWithTitle:@"推論: 既定"];
+  _effortPopup.lastItem.representedObject = @"";
+  NSDictionary *provider = _providerPopup.selectedItem.representedObject;
+  if ([provider[@"id"] isEqual:@"codex"]) {
+    for (NSDictionary *model in provider[@"models"]) {
+      if (![model[@"id"] isEqual:_modelPopup.selectedItem.representedObject]) continue;
+      NSString *defaultEffort = model[@"defaultReasoningEffort"];
+      if ([defaultEffort isKindOfClass:NSString.class])
+        _effortPopup.lastItem.title = [NSString stringWithFormat:@"推論: 既定 (%@)", defaultEffort];
+      for (NSString *effort in model[@"supportedReasoningEfforts"]) {
+        [_effortPopup addItemWithTitle:[@"推論: " stringByAppendingString:effort]];
+        _effortPopup.lastItem.representedObject = effort;
+        if (sender && [effort isEqual:previous]) [_effortPopup selectItem:_effortPopup.lastItem];
+      }
+    }
+  }
+  _effortPopup.enabled = _effortPopup.numberOfItems > 1 && _modelPopup.enabled;
 }
 - (NSDictionary *)generationRequestFor:(const Phrase &)input
                                 purpose:(uint32_t)purpose {
@@ -1315,6 +1402,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   return @{
     @"providerId": provider[@"id"] ?: @"",
     @"model": model,
+    @"reasoningEffort": [_selectedProviderId isEqual:@"codex"] ? (_effortPopup.selectedItem.representedObject ?: @"") : @"",
     @"endpoint": _endpointField.stringValue ?: @"",
     @"payload": @{
       @"version": @2,
@@ -1608,6 +1696,8 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 - (BOOL)isEditingTextForTesting { return MerlaiIsEditingTextInView(self); }
 - (void)setCaptureInfoForTesting:(const CaptureInfo &)info phrase:(const Phrase &)phrase {
   _useTestCapture = YES; _testCapture = info; _testCapturedPhrase = phrase;
+  if (info.state == Armed) { _loaded = false; _capturePresentationPending = NO; }
+  if (info.state == Armed || info.state == Capturing) self.capturePending = YES;
 }
 - (void)pollForTesting { [self poll]; }
 - (BOOL)isLoadedForTesting { return _loaded; }
@@ -1635,6 +1725,17 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 @end
 
 #if defined(MERLAI_UI_TESTING)
+extern "C" void merlai_ui_test_providers(NSView *view, NSArray *providers) {
+  [(MerlaiPhrasePanel *)view setProviders:providers error:nil];
+}
+extern "C" NSDictionary *merlai_ui_test_request(NSView *view) {
+  Phrase phrase{}; phrase.end = 4;
+  return [(MerlaiPhrasePanel *)view generationRequestFor:phrase purpose:0];
+}
+extern "C" void merlai_ui_test_generation_progress(NSView *view, BOOL active) {
+  if (active) [(MerlaiPhrasePanel *)view startGenerationProgress];
+  else [(MerlaiPhrasePanel *)view stopGenerationProgress];
+}
 extern "C" NSView *merlai_ui_test_create(void) {
   return [[MerlaiPhrasePanel alloc] initWithUnit:nullptr];
 }
