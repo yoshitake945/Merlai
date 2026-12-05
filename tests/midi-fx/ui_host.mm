@@ -315,6 +315,13 @@ int main() {
     assert([assistant.string containsString:@"追加 1音・削除 1音"]);
     assert(![[drag valueForKey:@"confirmed"] boolValue]);
 
+    Phrase shifted = phrase;
+    shifted.count = 1; shifted.notes[0].pitch = 78;
+    shifted.notes[0].start += .25; shifted.notes[0].end += .25;
+    merlai_ui_test_set_candidate(panel, &shifted);
+    [compareCandidate sendAction:compareCandidate.action to:compareCandidate.target];
+    assert([assistant.string containsString:@"移動 1音・追加 0音・削除 0音"]);
+
     merlai_ui_test_load_phrase(panel, &phrase);
     assert(merlai_ui_test_candidate_count(panel) == 0);
     assert(newestCandidate.hidden && oldestCandidate.hidden);
