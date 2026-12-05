@@ -349,7 +349,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   Phrase _original, _current, _draft;
   std::vector<Phrase> _undo;
   MerlaiPromptTextView *_instruction;
-  NSTextField *_message, *_captureSummary, *_activeSource, *_usageLabel;
+  NSTextField *_message, *_captureSummary, *_activeSource, *_usageLabel, *_quotaLabel;
   NSTextView *_assistantMessage;
   NSTextField *_sourceName;
   NSTextField *_endpointField;
@@ -583,7 +583,19 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _usageLabel.textColor = NSColor.secondaryLabelColor;
     _usageLabel.accessibilityIdentifier = @"merlai.usage-summary";
     [_assistantPanel addSubview:_usageLabel];
-    NSScrollView *assistantScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(10, 134, 212, 141)];
+    _quotaLabel = [NSTextField labelWithString:@"Codex利用枠: 読み込み中…"];
+    _quotaLabel.frame = NSMakeRect(10, 253, 174, 20);
+    _quotaLabel.font = [NSFont systemFontOfSize:9];
+    _quotaLabel.textColor = NSColor.secondaryLabelColor;
+    _quotaLabel.accessibilityIdentifier = @"merlai.cloud-quota";
+    [_assistantPanel addSubview:_quotaLabel];
+    MerlaiButton *quotaRefresh = [[MerlaiButton alloc] initWithFrame:NSMakeRect(190, 251, 32, 24)];
+    quotaRefresh.title = @"↻"; quotaRefresh.target = self;
+    quotaRefresh.action = @selector(refreshCloudQuota:);
+    quotaRefresh.accessibilityLabel = @"Codex利用枠を更新";
+    quotaRefresh.accessibilityIdentifier = @"merlai.cloud-quota-refresh";
+    [_assistantPanel addSubview:quotaRefresh];
+    NSScrollView *assistantScroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(10, 134, 212, 114)];
     assistantScroll.borderType = NSNoBorder;
     assistantScroll.hasVerticalScroller = YES;
     assistantScroll.drawsBackground = NO;
@@ -693,6 +705,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       block:^(NSTimer *t) { [weak poll]; }];
     _timer.tolerance = .08;
     [self refreshProviders:nil];
+    [self refreshCloudQuota:nil];
   }
   return self;
 }
@@ -1101,6 +1114,60 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     return nil;
   }
   return result;
+}
+- (NSString *)quotaResetText:(NSNumber *)timestamp {
+  if (![timestamp isKindOfClass:NSNumber.class]) return @"不明";
+  NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+  formatter.locale = [NSLocale localeWithLocaleIdentifier:@"ja_JP"];
+  formatter.dateFormat = @"M/d H:mm";
+  return [formatter stringFromDate:[NSDate dateWithTimeIntervalSince1970:timestamp.doubleValue]];
+}
+- (void)showCloudQuota:(NSDictionary *)quota {
+  NSDictionary *primary = quota[@"primary"], *secondary = quota[@"secondary"];
+  if (![primary isKindOfClass:NSDictionary.class] &&
+      ![secondary isKindOfClass:NSDictionary.class]) {
+    _quotaLabel.stringValue = @"Codex利用枠: 取得できません";
+    _quotaLabel.textColor = NSColor.secondaryLabelColor;
+    _quotaLabel.toolTip = @"Codexへログインし、更新を押してください。";
+    return;
+  }
+  double primaryUsed = [primary[@"usedPercent"] doubleValue];
+  double secondaryUsed = [secondary[@"usedPercent"] doubleValue];
+  _quotaLabel.stringValue = [NSString stringWithFormat:@"Codex 5h残%.0f%%・週残%.0f%%",
+    std::max(0.0, 100.0 - primaryUsed), std::max(0.0, 100.0 - secondaryUsed)];
+  NSString *plan = [quota[@"planType"] isKindOfClass:NSString.class]
+    ? [quota[@"planType"] capitalizedString] : @"契約";
+  _quotaLabel.toolTip = [NSString stringWithFormat:
+    @"%@ • 5時間 %.0f%%使用（%@リセット） • 週間 %.0f%%使用（%@リセット）",
+    plan, primaryUsed, [self quotaResetText:primary[@"resetsAt"]],
+    secondaryUsed, [self quotaResetText:secondary[@"resetsAt"]]];
+  BOOL allowed = ![quota[@"ordinaryUsageAllowed"] isKindOfClass:NSNumber.class] ||
+    [quota[@"ordinaryUsageAllowed"] boolValue];
+  double maxUsed = std::max(primaryUsed, secondaryUsed);
+  _quotaLabel.textColor = !allowed || maxUsed >= 100 ? NSColor.systemRedColor
+    : maxUsed >= 80 ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
+  _quotaLabel.accessibilityLabel = [NSString stringWithFormat:@"Codex契約利用枠、%@、%@",
+    _quotaLabel.stringValue, _quotaLabel.toolTip];
+}
+- (void)refreshCloudQuota:(id)sender {
+  _quotaLabel.stringValue = @"Codex利用枠: 読み込み中…";
+  __weak MerlaiPhrasePanel *weakSelf = self;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSString *error = nil;
+    NSData *data = [weakSelf runBridge:@[@"limits", @"codex"] input:nil error:&error];
+    NSDictionary *quota = data
+      ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      MerlaiPhrasePanel *panel = weakSelf;
+      if (!panel) return;
+      if ([quota isKindOfClass:NSDictionary.class]) [panel showCloudQuota:quota];
+      else {
+        panel->_quotaLabel.stringValue = @"Codex利用枠: 取得できません";
+        panel->_quotaLabel.textColor = NSColor.secondaryLabelColor;
+        panel->_quotaLabel.toolTip = error.length ? error : @"Codexへログインしてください。";
+      }
+    });
+  });
 }
 - (void)setGenerationStage:(NSString *)stage message:(NSString *)message {
   _generationStage = message.length ? message : stage;
@@ -1563,6 +1630,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 }
 - (NSUInteger)conversationCountForTesting { return _conversation.count; }
 - (NSUInteger)candidateCountForTesting { return _candidates.count; }
+- (void)showCloudQuotaForTesting:(NSDictionary *)quota { [self showCloudQuota:quota]; }
 #endif
 @end
 
@@ -1616,6 +1684,9 @@ extern "C" NSUInteger merlai_ui_test_conversation_count(NSView *view) {
 }
 extern "C" NSUInteger merlai_ui_test_candidate_count(NSView *view) {
   return [(MerlaiPhrasePanel *)view candidateCountForTesting];
+}
+extern "C" void merlai_ui_test_show_cloud_quota(NSView *view, NSDictionary *quota) {
+  [(MerlaiPhrasePanel *)view showCloudQuotaForTesting:quota];
 }
 #endif
 

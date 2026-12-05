@@ -71,12 +71,104 @@ struct GenerationUsage: Codable {
   let inputTokens, outputTokens, durationMs: Int
   let estimated: Bool
 }
+struct RateLimitWindow: Codable {
+  let usedPercent: Double
+  let windowDurationMins: Int?
+  let resetsAt: Int64?
+}
+struct CloudRateLimits: Codable {
+  let provider: String
+  let planType: String?
+  let ordinaryUsageAllowed: Bool?
+  let primary, secondary: RateLimitWindow?
+  let creditsBalance: String?
+}
 struct StreamEvent: Codable {
   let type: String
   let stage: String?
   let message: String?
   let result: GenerationResponse?
   let usage: GenerationUsage?
+}
+
+func normalizedCodexRateLimits(_ response: [String: Any]) throws -> CloudRateLimits {
+  guard let snapshot = response["rateLimits"] as? [String: Any] else {
+    throw Failure(message: "Codexの利用枠を読み取れません")
+  }
+  func window(_ value: Any?) -> RateLimitWindow? {
+    guard let object = value as? [String: Any],
+      let used = object["usedPercent"] as? NSNumber else { return nil }
+    return RateLimitWindow(usedPercent: used.doubleValue,
+      windowDurationMins: (object["windowDurationMins"] as? NSNumber)?.intValue,
+      resetsAt: (object["resetsAt"] as? NSNumber)?.int64Value)
+  }
+  let credits = snapshot["credits"] as? [String: Any]
+  return CloudRateLimits(provider: "codex", planType: snapshot["planType"] as? String,
+    ordinaryUsageAllowed: response["ordinaryUsageAllowed"] as? Bool,
+    primary: window(snapshot["primary"]), secondary: window(snapshot["secondary"]),
+    creditsBalance: credits?["balance"] as? String)
+}
+
+func codexRateLimits() throws -> CloudRateLimits {
+  guard let path = executable("codex") else { throw Failure(message: "codex が見つかりません") }
+  let process = Process()
+  process.executableURL = URL(fileURLWithPath: path)
+  process.arguments = ["app-server", "--stdio"]
+  let input = Pipe(), output = Pipe()
+  let errorURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  FileManager.default.createFile(atPath: errorURL.path, contents: nil)
+  defer { try? FileManager.default.removeItem(at: errorURL) }
+  let stderr = try FileHandle(forWritingTo: errorURL)
+  defer { try? stderr.close() }
+  process.standardInput = input
+  process.standardOutput = output
+  process.standardError = stderr
+  try process.run()
+  let initialize: [String: Any] = [
+    "id": 1, "method": "initialize",
+    "params": [
+      "clientInfo": ["name": "merlai", "title": "Merlai", "version": "0.1"],
+      "capabilities": ["experimentalApi": true, "requestAttestation": false],
+    ],
+  ]
+  func write(_ object: [String: Any]) throws {
+    var data = try JSONSerialization.data(withJSONObject: object)
+    data.append(0x0a)
+    input.fileHandleForWriting.write(data)
+  }
+  try write(initialize)
+  let deadline = Date().addingTimeInterval(10)
+  var buffer = Data()
+  var requested = false
+  var result: CloudRateLimits?
+  while result == nil && process.isRunning && Date() < deadline {
+    let chunk = output.fileHandleForReading.availableData
+    if chunk.isEmpty { break }
+    buffer.append(chunk)
+    while let newline = buffer.firstIndex(of: 0x0a) {
+      let line = buffer.prefix(upTo: newline)
+      buffer.removeSubrange(...newline)
+      guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+        let id = object["id"] as? NSNumber else { continue }
+      if id.intValue == 1 && !requested {
+        try write(["method": "initialized"])
+        try write(["id": 2, "method": "account/rateLimits/read",
+                   "params": ["excludeResetCreditDetails": true]])
+        requested = true
+      } else if id.intValue == 2, let response = object["result"] as? [String: Any] {
+        result = try normalizedCodexRateLimits(response)
+      }
+    }
+  }
+  input.fileHandleForWriting.closeFile()
+  if process.isRunning { process.terminate() }
+  guard let result else {
+    try? stderr.synchronize()
+    let diagnostic = (try? String(contentsOf: errorURL, encoding: .utf8)) ?? ""
+    throw Failure(message: diagnostic.isEmpty ? "Codexの利用枠取得がタイムアウトしました" :
+      diagnosticSummary(diagnostic))
+  }
+  return result
 }
 
 func executable(_ name: String) -> String? {
@@ -242,6 +334,17 @@ func selfTest() throws {
     result: response, usage: usage)
   guard try JSONDecoder().decode(StreamEvent.self, from: JSONEncoder().encode(event))
     .usage?.inputTokens == 10 else { throw Failure(message: "Usage event did not round-trip") }
+  let limits = try normalizedCodexRateLimits([
+    "ordinaryUsageAllowed": true,
+    "rateLimits": [
+      "planType": "plus",
+      "primary": ["usedPercent": 35, "windowDurationMins": 300, "resetsAt": 1_795_931_671],
+      "secondary": ["usedPercent": 98, "windowDurationMins": 10_080, "resetsAt": 1_795_976_526],
+      "credits": ["balance": "0"],
+    ],
+  ])
+  guard limits.primary?.usedPercent == 35, limits.secondary?.windowDurationMins == 10_080,
+    limits.planType == "plus" else { throw Failure(message: "Rate limits did not normalize") }
 }
 
 func prompt(_ payload: GenerationPayload) throws -> Data {
@@ -348,10 +451,15 @@ do {
       durationMs: Int(-started.timeIntervalSinceNow * 1000), estimated: true)
     try emit(StreamEvent(type: "result", stage: "complete", message: result.message,
       result: result, usage: usage))
+  case "limits":
+    guard args.count > 1, args[1] == "codex" else {
+      throw Failure(message: "このproviderは契約利用枠の取得に対応していません")
+    }
+    FileHandle.standardOutput.write(try JSONEncoder().encode(codexRateLimits()))
   case "self-test":
     try selfTest()
     FileHandle.standardOutput.write(Data("ModelBridge self-test passed\n".utf8))
-  default: throw Failure(message: "usage: ModelBridge providers [endpoint] | generate")
+  default: throw Failure(message: "usage: ModelBridge providers [endpoint] | generate | limits codex")
   }
 } catch {
   if CommandLine.arguments.dropFirst().first == "generate-stream" {
