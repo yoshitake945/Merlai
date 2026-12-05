@@ -186,111 +186,21 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 @interface MerlaiPianoRoll : NSView {
   Phrase _original, _proposal;
   BOOL _hasOriginal, _hasProposal;
-  BOOL _editable, _dragging, _resizing, _savedDragUndo;
-  NSInteger _selected;
-  NSPoint _dragOrigin;
-  Note _dragNote;
   uint8_t _displayLow, _displayHigh;
-  std::vector<Phrase> _editUndo;
-  __weak id _changeTarget;
-  SEL _changeAction;
 }
 - (void)setOriginal:(const Phrase &)p;
 - (void)setProposal:(const Phrase &)p visible:(BOOL)visible;
-- (void)clear;
-- (void)setEditable:(BOOL)editable target:(id)target action:(SEL)action;
-- (Phrase)proposal;
-- (void)undoCandidate;
 @end
 
 @implementation MerlaiPianoRoll
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
-- (BOOL)acceptsFirstResponder { return _editable; }
 - (void)setOriginal:(const Phrase &)p {
   _original = p; _hasOriginal = YES; [self setNeedsDisplay:YES];
 }
 - (void)setProposal:(const Phrase &)p visible:(BOOL)visible {
-  _proposal = p; _hasProposal = visible; _selected = -1; _editUndo.clear();
+  _proposal = p; _hasProposal = visible;
   [self setNeedsDisplay:YES];
-}
-- (void)clear {
-  _hasOriginal = _hasProposal = NO; [self setNeedsDisplay:YES];
-}
-- (void)setEditable:(BOOL)editable target:(id)target action:(SEL)action {
-  _editable = editable; _changeTarget = target; _changeAction = action; _selected = -1;
-}
-- (Phrase)proposal { return _proposal; }
-- (void)notifyChange {
-  [self setNeedsDisplay:YES];
-  if (_changeTarget && _changeAction) [NSApp sendAction:_changeAction to:_changeTarget from:self];
-}
-- (NSRect)proposalLane {
-  NSRect plot = NSInsetRect(self.bounds, 8, 7); plot.origin.x += 72; plot.size.width -= 72;
-  CGFloat h = (plot.size.height - 8) / 2;
-  return NSMakeRect(plot.origin.x, plot.origin.y + h + 8, plot.size.width, h);
-}
-- (NSRect)noteRect:(const Note &)note lane:(NSRect)lane {
-  double duration = std::max(0.001, _proposal.end - _proposal.start);
-  double pitchSpan = std::max<int>(5, _displayHigh - _displayLow + 1);
-  CGFloat x = lane.origin.x + lane.size.width * note.start / duration;
-  CGFloat width = std::max<CGFloat>(5, lane.size.width * (note.end - note.start) / duration);
-  CGFloat y = lane.origin.y + 3 + (_displayHigh - note.pitch) / pitchSpan * (lane.size.height - 12);
-  return NSMakeRect(x, y, width, 8);
-}
-- (void)mouseDown:(NSEvent *)event {
-  if (!_editable || !_hasProposal) return [super mouseDown:event];
-  [self.window makeFirstResponder:self];
-  NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-  NSRect lane = [self proposalLane]; _selected = -1;
-  for (NSInteger i = (NSInteger)_proposal.count - 1; i >= 0; --i) {
-    NSRect rect = NSInsetRect([self noteRect:_proposal.notes[i] lane:lane], -3, -3);
-    if (NSPointInRect(point, rect)) {
-      _selected = i; _dragging = YES; _dragOrigin = point; _dragNote = _proposal.notes[i];
-      _resizing = point.x >= NSMaxX(rect) - 9; _savedDragUndo = NO; break;
-    }
-  }
-  [self setNeedsDisplay:YES];
-}
-- (void)mouseDragged:(NSEvent *)event {
-  if (!_dragging || _selected < 0 || _selected >= (NSInteger)_proposal.count) return;
-  NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-  NSRect lane = [self proposalLane]; double span = _proposal.end - _proposal.start;
-  if (!_savedDragUndo) { _editUndo.push_back(_proposal); _savedDragUndo = YES; }
-  double beatDelta = (point.x - _dragOrigin.x) / lane.size.width * span;
-  double pitchSpan = std::max<int>(5, _displayHigh - _displayLow + 1);
-  int pitchDelta = (int)std::lround(-(point.y - _dragOrigin.y) / (lane.size.height - 12) * pitchSpan);
-  bool snap = !(event.modifierFlags & NSEventModifierFlagOption);
-  auto quantize = [&](double value) { return snap ? std::round(value * 4.) / 4. : value; };
-  Note note = _dragNote;
-  if (_resizing) {
-    note.end = std::clamp(quantize(_dragNote.end + beatDelta), note.start + 0.01, span);
-  } else {
-    double length = note.end - note.start;
-    note.start = std::clamp(quantize(_dragNote.start + beatDelta), 0., std::max(0., span - length));
-    note.end = note.start + length;
-    note.pitch = (uint8_t)std::clamp<int>((int)_dragNote.pitch + pitchDelta, 0, 127);
-  }
-  _proposal.notes[_selected] = note; [self notifyChange];
-}
-- (void)mouseUp:(NSEvent *)event { _dragging = NO; _savedDragUndo = NO; }
-- (void)keyDown:(NSEvent *)event {
-  if ((event.modifierFlags & NSEventModifierFlagCommand) &&
-      [event.charactersIgnoringModifiers.lowercaseString isEqual:@"z"]) {
-    [self undoCandidate]; return;
-  }
-  if ((event.keyCode == 51 || event.keyCode == 117) && _selected >= 0 &&
-      _selected < (NSInteger)_proposal.count) {
-    _editUndo.push_back(_proposal);
-    for (uint32_t i = (uint32_t)_selected; i + 1 < _proposal.count; ++i)
-      _proposal.notes[i] = _proposal.notes[i + 1];
-    --_proposal.count; _selected = -1; [self notifyChange]; return;
-  }
-  [super keyDown:event];
-}
-- (void)undoCandidate {
-  if (_editUndo.empty()) return;
-  _proposal = _editUndo.back(); _editUndo.pop_back(); _selected = -1; [self notifyChange];
 }
 - (void)drawPhrase:(const Phrase &)p rect:(NSRect)r color:(NSColor *)color
                  low:(uint8_t)low high:(uint8_t)high {
@@ -352,13 +262,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     [@"指示を確認すると表示されます"
         drawAtPoint:NSMakePoint(bottom.origin.x + 10, bottom.origin.y + 9)
       withAttributes:empty];
-  }
-  if (_editable && _selected >= 0 && _selected < (NSInteger)_proposal.count) {
-    [[NSColor whiteColor] setStroke];
-    NSBezierPath *selection = [NSBezierPath bezierPathWithRoundedRect:
-      NSInsetRect([self noteRect:_proposal.notes[_selected] lane:[self proposalLane]], -2, -2)
-      xRadius:2 yRadius:2];
-    selection.lineWidth = 2; [selection stroke];
   }
 }
 @end
@@ -706,7 +609,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _editorRoll.accessibilityLabel = @"MIDI候補差分表示";
     _editorRoll.accessibilityIdentifier = @"merlai.editor-roll";
     _editorRoll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    [_editorRoll setEditable:NO target:nil action:nil];
     [_editorView addSubview:_editorRoll];
     _editorRevisedButton = [[MerlaiButton alloc] initWithFrame:NSZeroRect];
     _editorRevisedButton.title = @"修正案を聴く"; _editorRevisedButton.target = self;
@@ -1041,22 +943,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSURL *url = _lastMIDIURL ?: [self midiDragURL];
   if (url) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[url]];
 }
-- (void)beginManualEdit:(id)sender {
-  if (!_loaded) { _message.stringValue = @"先にフレーズを取り込んでください。"; return; }
-  _draft = _current; _hasDraft = true;
-  [_roll setProposal:_draft visible:YES]; [_editorRoll setOriginal:_original];
-  [_editorRoll setProposal:_draft visible:YES];
-  _apply.enabled = _revisedButton.enabled = YES;
-  _editorApplyButton.enabled = _editorRevisedButton.enabled = YES;
-  [self setExportEnabled:YES confirmed:NO];
-}
-- (void)editorChanged:(MerlaiPianoRoll *)sender {
-  _draft = [sender proposal]; _hasDraft = true;
-  [_roll setProposal:_draft visible:YES]; _apply.enabled = _revisedButton.enabled = YES;
-  _editorApplyButton.enabled = _editorRevisedButton.enabled = YES;
-  [self setExportEnabled:YES confirmed:NO];
-}
-- (void)undoManualEdit:(id)sender { [_editorRoll undoCandidate]; }
 - (void)dealloc { [_generationTimer invalidate]; [_modelTask terminate]; }
 - (void)renameSource:(id)sender {
   merlai_link_rename(_instanceId, _sourceName.stringValue.UTF8String);
