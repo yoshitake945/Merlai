@@ -1,4 +1,5 @@
 #include "../../macos/MidiFX/Phrase.h"
+#include "../../macos/MidiFX/SavedPhrase.h"
 #import <Cocoa/Cocoa.h>
 #import "../../macos/MidiFX/UIPolling.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -7,6 +8,8 @@
 #include "polling_lifecycle.h"
 
 extern "C" NSView *merlai_ui_test_create(void);
+extern "C" NSData *merlai_ui_test_snapshot(NSView *);
+extern "C" void merlai_ui_test_restore(NSView *, NSData *);
 extern "C" void merlai_ui_test_providers(NSView *, NSArray *);
 extern "C" NSDictionary *merlai_ui_test_request(NSView *);
 extern "C" void merlai_ui_test_generation_progress(NSView *, BOOL);
@@ -168,7 +171,18 @@ int main() {
 
     merlai_ui_test_load_phrase(panel, &phrase);
     Phrase candidate = phrase; candidate.count = 1; candidate.notes[0].pitch = 72;
+    NSView *restoredEditor = merlai_ui_test_create();
     merlai_ui_test_set_candidate(panel, &candidate);
+    NSData *snapshot = merlai_ui_test_snapshot(panel);
+    merlai_ui_test_restore(restoredEditor, snapshot);
+    assert(merlai_ui_test_candidate_count(restoredEditor) == 1);
+    assert(merlai_ui_test_draft_count(restoredEditor) == 1);
+    Phrase restoredCandidate{};
+    merlai_ui_test_export_phrase(restoredEditor, &restoredCandidate);
+    assert(restoredCandidate.notes[0].pitch == 72);
+    merlai_ui_test_restore(restoredEditor, [snapshot subdataWithRange:NSMakeRange(0, 8)]);
+    assert(merlai_ui_test_candidate_count(restoredEditor) == 1);
+    assert(merlai_ui_test_draft_count(restoredEditor) == 1);
     assert(merlai_ui_test_candidate_count(panel) == 1);
     assert([[drag valueForKey:@"enabled"] boolValue]);
     assert(![[drag valueForKey:@"confirmed"] boolValue]);
@@ -235,6 +249,15 @@ int main() {
     assert([assistant.string containsString:@"2音・C4〜E4"]);
     assert([assistant.string containsString:@"和声の手がかり"]);
     assert([assistant.string containsString:@"C Majorへの適合 2/2音"]);
+
+    merlai_ui_test_show_response(panel, @{
+      @"message": NSNull.null,
+      @"usage": @{@"inputTokens": NSNull.null},
+      @"suggestions": @[NSNull.null, @42, @"有効な提案"]
+    });
+    assert([assistant.string containsString:@"モデルから説明はありませんでした。"]);
+    assert(!firstSuggestion.hidden && [firstSuggestion.title isEqualToString:@"有効な提案"]);
+    assert(((NSButton *)find(panel, @"merlai.suggestion.1")).hidden);
 
     tabs.selectedSegment = 1;
     [tabs sendAction:tabs.action to:tabs.target];
@@ -335,6 +358,22 @@ int main() {
     merlai_ui_test_generation_progress(panel, NO);
     pollingView.testWindowVisible = YES; [pollingView updatePolling];
     assert(![panel valueForKey:@"generationTimer"]);
+
+    Phrase source{}; source.end = 4; source.count = 1;
+    source.notes[0] = {0, 2, 60, 90, 0};
+    NSData *encoded = EncodeSavedPhrase(source);
+    Phrase restored{};
+    assert(DecodeSavedPhrase(encoded, restored));
+    assert(restored.count == 1 && restored.notes[0].end == 2);
+    assert(DecodeSavedPhrase([NSData dataWithBytes:&source length:sizeof(source)], restored));
+    assert(!DecodeSavedPhrase([encoded subdataWithRange:NSMakeRange(0, encoded.length - 1)], restored));
+    source.notes[0].pitch = 255;
+    assert(!DecodeSavedPhrase(EncodeSavedPhrase(source), restored));
+    assert(!DecodeSavedPhrase(NSNull.null, restored));
+    assert(restored.count == 1 && restored.notes[0].pitch == 60);
+    source.count = Capacity + 1;
+    assert(!EncodeSavedPhrase(source));
+    assert(!DecodeSavedPhrase([NSData dataWithBytes:&source length:sizeof(source)], restored));
 
     testPollingLifecycle(merlai_ui_test_create, merlai_ui_test_set_capture);
     puts("AU Cocoa UI focus, tab visibility, accessibility, and hit testing passed.");
