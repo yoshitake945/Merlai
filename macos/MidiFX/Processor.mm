@@ -7,6 +7,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <CoreFoundation/CoreFoundation.h>
+#include <vector>
+#include <mutex>
 
 class MerlaiFX : public ausdk::AUBase {
   using Base = ausdk::AUBase;
@@ -41,6 +44,8 @@ class MerlaiFX : public ausdk::AUBase {
   // Ordered by the control thread before publication.
   std::array<Event, Capacity * 2> prepared{};
   size_t preparedCount = 0;
+  std::vector<UInt8> editorSnapshot;
+  std::mutex editorSnapshotMutex;
   void send(const AudioTimeStamp &time, UInt32 offset, UInt8 status, UInt8 a,
             UInt8 b) {
     if (!callback.midiOutputCallback)
@@ -116,7 +121,37 @@ class MerlaiFX : public ausdk::AUBase {
 public:
   explicit MerlaiFX(AudioComponentInstance instance)
       : Base(instance, 0, 1), instanceId(merlai_link_register()) {}
-  ~MerlaiFX() override { merlai_link_unregister(instanceId); }
+  ~MerlaiFX() override {
+    merlai_link_unregister(instanceId);
+  }
+  OSStatus SaveState(CFPropertyListRef *out) override {
+    const auto result = Base::SaveState(out);
+    std::lock_guard lock(editorSnapshotMutex);
+    if (result != noErr || editorSnapshot.empty()) return result;
+    auto dict = CFDictionaryCreateMutableCopy(nullptr, 0, (CFDictionaryRef)*out);
+    auto data = CFDataCreate(nullptr, editorSnapshot.data(), editorSnapshot.size());
+    CFDictionarySetValue(dict, CFSTR("merlai.editor"), data);
+    CFRelease(data);
+    CFRelease(*out);
+    *out = dict;
+    return noErr;
+  }
+  OSStatus RestoreState(CFPropertyListRef plist) override {
+    if (!plist || CFGetTypeID(plist) != CFDictionaryGetTypeID()) return paramErr;
+    auto dict = (CFDictionaryRef)plist;
+    auto legacy = CFDictionaryContainsKey(dict, CFSTR("original"));
+    auto result = legacy ? noErr : Base::RestoreState(plist);
+    if (result != noErr) return result;
+    auto data = (CFDataRef)CFDictionaryGetValue(dict, CFSTR("merlai.editor"));
+    if (legacy) data = CFPropertyListCreateData(nullptr, plist, kCFPropertyListBinaryFormat_v1_0, 0, nullptr);
+    std::lock_guard lock(editorSnapshotMutex);
+    editorSnapshot.clear();
+    if (data && CFGetTypeID(data) == CFDataGetTypeID() &&
+        CFDataGetLength(data) <= EditorSnapshotLimit)
+      editorSnapshot.assign(CFDataGetBytePtr(data), CFDataGetBytePtr(data) + CFDataGetLength(data));
+    if (legacy && data) CFRelease(data);
+    return noErr;
+  }
   bool CanScheduleParameters() const noexcept AUSDK_RTSAFE override {
     return false;
   }
@@ -171,7 +206,9 @@ public:
           std::abs(previousEnd - right) <= frames * step &&
           std::abs(beat - left) <= frames * step)
         finish();
-      silence(time, 0);
+      // Transport changes must not synthesize note-offs in pass-through mode.
+      if (editing)
+        silence(time, 0);
       editing = false;
       if (state == Capturing &&
           (!loop || overflow || std::abs(beat - left) > 2 * step))
@@ -237,6 +274,10 @@ public:
     case kAudioUnitProperty_CocoaUI:
       size = sizeof(AudioUnitCocoaViewInfo);
       return noErr;
+    case EditorSnapshot:
+      size = sizeof(UInt32) + EditorSnapshotLimit;
+      writable = true;
+      return noErr;
     case kAudioUnitProperty_MIDIOutputCallbackInfo:
       size = sizeof(CFArrayRef);
       return noErr;
@@ -287,6 +328,13 @@ public:
       info->mCocoaAUViewBundleLocation = CFBundleCopyBundleURL(bundle);
       info->mCocoaAUViewClass[0] =
           (CFStringRef)CFRetain(CFSTR("MerlaiPhraseViewFactory"));
+      return noErr;
+    }
+    case EditorSnapshot: {
+      std::lock_guard lock(editorSnapshotMutex);
+      std::memset(out, 0, sizeof(UInt32) + EditorSnapshotLimit);
+      *static_cast<UInt32 *>(out) = editorSnapshot.size();
+      std::copy(editorSnapshot.begin(), editorSnapshot.end(), static_cast<UInt8 *>(out) + sizeof(UInt32));
       return noErr;
     }
     case kAudioUnitProperty_MIDIOutputCallbackInfo: {
@@ -340,6 +388,13 @@ public:
                        UInt32 size) override {
     if (scope != kAudioUnitScope_Global || el != 0)
       return Base::SetProperty(id, scope, el, data, size);
+    if (id == EditorSnapshot) {
+      if (!data || !size || size > EditorSnapshotLimit) return paramErr;
+      std::lock_guard lock(editorSnapshotMutex);
+      auto bytes = static_cast<const UInt8 *>(data);
+      editorSnapshot.assign(bytes, bytes + size);
+      return noErr;
+    }
     if (id == kAudioUnitProperty_MIDIOutputCallback &&
         size == sizeof(callback)) {
       memcpy(&callback, data, size);

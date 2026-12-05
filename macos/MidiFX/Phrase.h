@@ -52,5 +52,7 @@ enum : unsigned {
   Status,
   CaptureProgress,
   InstanceID,
-  CurrentMusicalContext
+  CurrentMusicalContext,
+  EditorSnapshot
 };
+constexpr size_t EditorSnapshotLimit = 2 * 1024 * 1024;

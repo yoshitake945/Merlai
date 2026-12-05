@@ -1,11 +1,38 @@
 import Foundation
 import Darwin
 
+let providerProcessLock = NSLock()
 var activeProviderProcess: Process?
+var providerShutdownRequested = false
+
+func startProvider(_ process: Process) throws {
+  providerProcessLock.lock()
+  defer { providerProcessLock.unlock() }
+  guard !providerShutdownRequested else { throw Failure(message: "モデル処理を中止しました。") }
+  try process.run()
+  activeProviderProcess = process
+}
+
+func stopProvider(_ process: Process) {
+  providerProcessLock.lock()
+  defer { providerProcessLock.unlock() }
+  if activeProviderProcess === process { activeProviderProcess = nil }
+  if process.isRunning {
+    process.terminate()
+    let deadline = ProcessInfo.processInfo.systemUptime + 0.5
+    while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline { usleep(10_000) }
+    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+  }
+  process.waitUntilExit()
+}
 signal(SIGTERM, SIG_IGN)
 let terminationSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
 terminationSource.setEventHandler {
-  activeProviderProcess?.terminate()
+  providerProcessLock.lock()
+  providerShutdownRequested = true
+  let process = activeProviderProcess
+  providerProcessLock.unlock()
+  if let process { stopProvider(process) }
   exit(143)
 }
 terminationSource.resume()
@@ -124,14 +151,10 @@ func codexRPC(_ method: String, params: [String: Any], pathOverride: String? = n
   process.arguments = ["app-server", "--stdio"]
   process.standardInput = input; process.standardOutput = output
   process.standardError = FileHandle.nullDevice
-  try process.run()
+  try startProvider(process)
   defer {
     try? input.fileHandleForWriting.close()
-    if process.isRunning { process.terminate() }
-    let stop = ProcessInfo.processInfo.systemUptime + 0.5
-    while process.isRunning && ProcessInfo.processInfo.systemUptime < stop { usleep(10_000) }
-    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-    process.waitUntilExit()
+    stopProvider(process)
     try? output.fileHandleForReading.close()
   }
   func write(_ value: [String: Any]) throws {
@@ -299,34 +322,42 @@ func providers(manualEndpoint: String?) -> [Provider] {
   return result
 }
 
+let codexGenerationTimeout: TimeInterval = 270
+
 func run(_ path: String, _ arguments: [String], input: Data, timeout: TimeInterval = 120) throws -> Data {
   let process = Process()
   process.executableURL = URL(fileURLWithPath: path)
   process.arguments = arguments
   process.currentDirectoryURL = FileManager.default.temporaryDirectory
-  let stdin = Pipe()
-  let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-  let errorURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-  FileManager.default.createFile(atPath: outputURL.path, contents: nil)
-  FileManager.default.createFile(atPath: errorURL.path, contents: nil)
-  defer {
-    try? FileManager.default.removeItem(at: outputURL)
-    try? FileManager.default.removeItem(at: errorURL)
-  }
+  let files = FileManager.default
+  let scratch = files.temporaryDirectory.appendingPathComponent("merlai-" + UUID().uuidString, isDirectory: true)
+  try files.createDirectory(at: scratch, withIntermediateDirectories: false,
+                            attributes: [.posixPermissions: 0o700])
+  defer { try? files.removeItem(at: scratch) }
+  let inputURL = scratch.appendingPathComponent("input")
+  let outputURL = scratch.appendingPathComponent("output")
+  let errorURL = scratch.appendingPathComponent("error")
+  try input.write(to: inputURL)
+  let stdin = try FileHandle(forReadingFrom: inputURL)
+  defer { try? stdin.close() }
+  try files.removeItem(at: inputURL)
+  try Data().write(to: outputURL)
+  try Data().write(to: errorURL)
   let stdout = try FileHandle(forWritingTo: outputURL)
   let stderr = try FileHandle(forWritingTo: errorURL)
   defer { try? stdout.close(); try? stderr.close() }
   process.standardInput = stdin
   process.standardOutput = stdout
   process.standardError = stderr
-  activeProviderProcess = process
-  defer { activeProviderProcess = nil }
-  try process.run()
-  stdin.fileHandleForWriting.write(input)
-  try stdin.fileHandleForWriting.close()
-  let deadline = Date().addingTimeInterval(timeout)
-  while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
-  if process.isRunning { process.terminate(); throw Failure(message: "Model provider timed out") }
+  let deadline = ProcessInfo.processInfo.systemUptime + timeout
+  try startProvider(process)
+  defer { stopProvider(process) }
+  while process.isRunning && ProcessInfo.processInfo.systemUptime < deadline {
+    Thread.sleep(forTimeInterval: 0.05)
+  }
+  if process.isRunning {
+    throw Failure(message: "モデルの生成が\(Int(timeout))秒でタイムアウトしました。範囲を短くするか、推論の強さを下げて再試行してください。")
+  }
   try? stdout.synchronize()
   try? stderr.synchronize()
   let output = try Data(contentsOf: outputURL)
@@ -406,6 +437,15 @@ func selfTest() throws {
     _ = try codexRPC("model/list", params: [:], pathOverride: fixture.path, timeout: 0.15)
     preconditionFailure("Silent server must time out")
   } catch { precondition(ProcessInfo.processInfo.systemUptime - start < 2) }
+  let largeInput = Data(repeating: 65, count: 256 * 1024)
+  let echoed = try run("/bin/cat", [], input: largeInput, timeout: 5)
+  precondition(echoed == largeInput)
+  do {
+    _ = try run("/bin/sh", ["-c", "trap '' TERM; exec /bin/sleep 5"], input: largeInput, timeout: 0.2)
+    preconditionFailure("Silent provider must time out")
+  } catch let failure as Failure {
+    precondition(failure.message.contains("タイムアウト"))
+  }
 
   let value = try JSONSerialization.jsonObject(with: Data(schema.utf8))
   guard validateStrictSchema(value) else { throw Failure(message: "Model schema is not strict") }
@@ -459,7 +499,7 @@ func generate(_ request: GenerateRequest, progress: ((String, String) -> Void)? 
     args += try codexSelectionArguments(model: request.model, effort: request.reasoningEffort)
     args.append("-")
     progress?("generating", "CodexがMIDI候補を生成しています")
-    _ = try run(path, args, input: input)
+    _ = try run(path, args, input: input, timeout: codexGenerationTimeout)
     raw = try Data(contentsOf: outputURL)
   case "claude":
     guard let path = executable("claude") else { throw Failure(message: "claude が見つかりません") }

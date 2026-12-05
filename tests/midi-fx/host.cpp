@@ -5,11 +5,13 @@
 #include <CoreMIDI/CoreMIDI.h>
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 struct Host {
   double beat = 0, rate = 44100, tempo = 0;
   bool playing = true;
   std::vector<int> keys;
+  std::vector<int> releasedKeys;
   static OSStatus timing(void *ctx, double *beat, double *tempo) {
     auto &h = *static_cast<Host *>(ctx);
     if (beat)
@@ -42,6 +44,8 @@ struct Host {
     for (unsigned i = 0; i < list->numPackets; i++, p = MIDIPacketNext(p)) {
       if ((p->data[0] & 0xf0) == 0x90 && p->data[2])
         h.keys.push_back(p->data[1]);
+      if ((p->data[0] & 0xf0) == 0x80)
+        h.releasedKeys.push_back(p->data[1]);
     }
     return noErr;
   }
@@ -53,6 +57,25 @@ int main() {
   assert(comp);
   AudioUnit au = nullptr;
   assert(AudioComponentInstanceNew(comp, &au) == 0);
+  const UInt8 editorState[] = {1, 2, 3, 4};
+  assert(AudioUnitSetProperty(au, EditorSnapshot, 0, 0, editorState, sizeof(editorState)) == noErr);
+  CFPropertyListRef saved = nullptr;
+  UInt32 savedSize = sizeof(saved);
+  assert(AudioUnitGetProperty(au, kAudioUnitProperty_ClassInfo, 0, 0, &saved, &savedSize) == noErr);
+  AudioUnit reopened = nullptr;
+  assert(AudioComponentInstanceNew(comp, &reopened) == noErr);
+  std::vector<UInt32> snapshot(1 + EditorSnapshotLimit / sizeof(UInt32));
+  auto readSnapshot = [&] {
+    UInt32 size = snapshot.size() * sizeof(UInt32);
+    assert(AudioUnitGetProperty(reopened, EditorSnapshot, 0, 0, snapshot.data(), &size) == noErr);
+    return snapshot.front();
+  };
+  assert(readSnapshot() == 0);
+  assert(AudioUnitSetProperty(reopened, kAudioUnitProperty_ClassInfo, 0, 0, &saved, savedSize) == noErr);
+  assert(readSnapshot() == sizeof(editorState));
+  assert(std::memcmp(snapshot.data() + 1, editorState, sizeof(editorState)) == 0);
+  CFRelease(saved);
+  AudioComponentInstanceDispose(reopened);
   auto set = [&](UInt32 id, const auto &value) {
     assert(AudioUnitSetProperty(au, id, 0, 0, &value, sizeof(value)) == 0);
   };
@@ -74,7 +97,7 @@ int main() {
     AudioBuffer buffers[2];
   } out{2, {{1, 1024, nullptr}, {1, 1024, nullptr}}};
   double sample = 0;
-  auto block = [&](int beat, double hostOffset = 0.) {
+  auto block = [&](int beat, double hostOffset = 0., bool sustain = false) {
     h.beat = beat + hostOffset;
     AudioTimeStamp t{};
     t.mSampleTime = sample;
@@ -83,7 +106,8 @@ int main() {
     for (int i = 0; i < 4; i++) {
       UInt32 k = 60 + beat * 4 + i;
       assert(!MusicDeviceMIDIEvent(au, 0x90, k, 80, i * 64));
-      assert(!MusicDeviceMIDIEvent(au, 0x80, k, 0, i * 64 + 32));
+      if (!sustain)
+        assert(!MusicDeviceMIDIEvent(au, 0x80, k, 0, i * 64 + 32));
     }
     for (auto &b : out.buffers) {
       b.mData = nullptr;
@@ -93,6 +117,11 @@ int main() {
     assert(!AudioUnitRender(au, &flags, &t, 0, 256,
                             reinterpret_cast<AudioBufferList *>(&out)));
   };
+  block(0, 0, true);
+  h.releasedKeys.clear();
+  block(1);
+  block(0);
+  assert(h.releasedKeys.size() == 8);
   set(Arm, 1u);
   CaptureInfo capture{};
   size = sizeof(capture);
