@@ -300,6 +300,8 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   uint64_t _loadedSourceId, _loadedSourceRevision;
   NSString *_loadedSourceName, *_loadedSourceKind;
   NSDictionary *_capturedMeter;
+  NSMutableArray<NSDictionary *> *_contextSources;
+  MerlaiPopUpButton *_contextRole;
   NSArray<NSDictionary *> *_providers;
   bool _loaded, _hasDraft, _forceBuiltinOnce;
   NSURL *_lastMIDIURL;
@@ -376,6 +378,15 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     [_generationView addSubview:_sourcePopup];
     [self button:@"入力を読み込む" action:@selector(loadSource:)
            frame:NSMakeRect(350, 500, 98, 27)];
+    _contextSources = [NSMutableArray array];
+    _contextRole = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(16, 163, 132, 27)];
+    [_contextRole addItemsWithTitles:@[@"コード", @"ベース", @"ドラム", @"参照"]];
+    _contextRole.accessibilityLabel = @"追加する入力の役割";
+    [_generationView addSubview:_contextRole];
+    [self button:@"入力を文脈に追加" action:@selector(addContextSource:)
+           frame:NSMakeRect(155, 163, 150, 27)].accessibilityIdentifier = @"merlai.context-add";
+    [self button:@"追加文脈をクリア" action:@selector(clearContextSources:)
+           frame:NSMakeRect(312, 163, 150, 27)];
     _purposePopup = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(454, 500, 120, 27)];
     _purposePopup.accessibilityIdentifier = @"merlai.purpose";
     [_purposePopup addItemsWithTitles:@[@"編集", @"ベース", @"コード", @"対旋律", @"続きを生成",
@@ -653,6 +664,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     @"loadedSourceName": _loadedSourceName ?: @"",
     @"loadedSourceKind": _loadedSourceKind ?: @"",
     @"capturedMeter": _capturedMeter ?: @{},
+    @"contextSources": [_contextSources copy],
     @"undo": @[],
     @"instruction": _instruction.string ?: @"",
     @"purpose": @(_purposePopup.indexOfSelectedItem),
@@ -726,6 +738,19 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   _capturedMeter = [meter isKindOfClass:NSDictionary.class] &&
     [meter[@"tempo"] isKindOfClass:NSNumber.class] &&
     [meter[@"signature"] isKindOfClass:NSString.class] ? meter : nil;
+  [_contextSources removeAllObjects];
+  if ([state[@"contextSources"] isKindOfClass:NSArray.class]) {
+    for (NSDictionary *entry in state[@"contextSources"]) {
+      if (![entry isKindOfClass:NSDictionary.class] ||
+          ![@[@"chords", @"bass", @"drums", @"reference"] containsObject:entry[@"role"]] ||
+          ![entry[@"sourceId"] isKindOfClass:NSNumber.class] ||
+          ![entry[@"sourceRevision"] isKindOfClass:NSNumber.class]) continue;
+      Phrase phrase{};
+      if (!DecodeSavedPhrase(entry[@"phrase"], phrase) || !phrase.count) continue;
+      [_contextSources addObject:entry];
+      if (_contextSources.count == 4) break;
+    }
+  }
   [_candidates removeAllObjects];
   for (NSDictionary *candidate in state[@"candidates"]) {
     Phrase candidatePhrase{};
@@ -1056,6 +1081,34 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   [self setExportEnabled:NO];
   _message.stringValue =
     @"取り込み完了。青い原案を確認し、変更指示を書いて「変更内容を確認」を押してください。";
+}
+- (void)clearContextSources:(id)sender {
+  [_contextSources removeAllObjects];
+  _message.stringValue = @"追加文脈をクリアしました。";
+  [self savePersistentState];
+}
+- (void)addContextSource:(id)sender {
+  NSDictionary *selected = _sourcePopup.selectedItem.representedObject;
+  NSNumber *source = selected[@"id"];
+  Phrase phrase{};
+  uint64_t revision = 0;
+  if (!_loaded || !source || source.unsignedLongLongValue == _loadedSourceId ||
+      !merlai_link_read(source.unsignedLongLongValue, phrase, revision) ||
+      !phrase.count || phrase.end <= _original.start || phrase.start >= _original.end) {
+    _message.stringValue = @"原案を読み込み、同じ区間と重なる別の入力元を選んでください。";
+    return;
+  }
+  NSString *role = @[@"chords", @"bass", @"drums", @"reference"][_contextRole.indexOfSelectedItem];
+  NSUInteger previous = [_contextSources indexOfObjectPassingTest:^BOOL(NSDictionary *entry, NSUInteger index, BOOL *stop) {
+    return [entry[@"sourceId"] isEqual:source];
+  }];
+  NSDictionary *entry = @{@"role": role, @"sourceId": source, @"sourceRevision": @(revision),
+                          @"phrase": EncodeSavedPhrase(phrase)};
+  if (previous != NSNotFound) _contextSources[previous] = entry;
+  else if (_contextSources.count < 4) [_contextSources addObject:entry];
+  else { _message.stringValue = @"追加文脈は4件までです。"; return; }
+  _message.stringValue = [NSString stringWithFormat:@"追加文脈: %lu件。", (unsigned long)_contextSources.count];
+  [self savePersistentState];
 }
 - (void)loadSource:(id)sender {
   NSDictionary *represented = _sourcePopup.selectedItem.representedObject;
@@ -1412,13 +1465,38 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   _capturedMeter = @{@"tempo": @(context.tempo),
     @"signature": [NSString stringWithFormat:@"%g/%u", context.numerator, context.denominator]};
 }
-- (NSDictionary *)generationRequestFor:(const Phrase &)input
-                                purpose:(uint32_t)purpose {
+- (NSArray *)wireNotes:(const Phrase &)input {
   NSMutableArray *notes = [NSMutableArray arrayWithCapacity:input.count];
   for (uint32_t i = 0; i < input.count; ++i) {
     const Note &n = input.notes[i];
     [notes addObject:@{@"start": @(n.start), @"end": @(n.end), @"pitch": @(n.pitch),
       @"velocity": @(n.velocity), @"channel": @(n.channel)}];
+  }
+  return notes;
+}
+- (Phrase)contextPhrase:(NSDictionary *)entry alignedTo:(const Phrase &)input {
+  Phrase source{}, aligned{};
+  if (!DecodeSavedPhrase(entry[@"phrase"], source)) return aligned;
+  const double offset = source.start - input.start;
+  const double span = input.end - input.start;
+  for (uint32_t i = 0; i < source.count; ++i) {
+    Note note = source.notes[i];
+    note.start = std::max(0., note.start + offset);
+    note.end = std::min(span, note.end + offset);
+    if (note.end > note.start) aligned.notes[aligned.count++] = note;
+  }
+  return aligned;
+}
+- (NSDictionary *)generationRequestFor:(const Phrase &)input
+                                purpose:(uint32_t)purpose {
+  NSArray *notes = [self wireNotes:input];
+  NSMutableArray *contexts = [NSMutableArray arrayWithObject:@{@"role": @"melody", @"notes": notes,
+    @"sourceId": @(_loadedSourceId), @"sourceRevision": @(_loadedSourceRevision)}];
+  for (NSDictionary *entry in _contextSources) {
+    Phrase phrase = [self contextPhrase:entry alignedTo:input];
+    if (!phrase.count) continue;
+    [contexts addObject:@{@"role": entry[@"role"], @"notes": [self wireNotes:phrase],
+      @"sourceId": entry[@"sourceId"], @"sourceRevision": entry[@"sourceRevision"]}];
   }
   NSDictionary *provider = _providerPopup.selectedItem.representedObject;
   NSString *model = _modelPopup.selectedItem.representedObject ?: @"";
@@ -1445,8 +1523,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
         @"timeSignature": timeSignature, @"source": source,
         @"sourceId": @(_loadedSourceId), @"sourceRevision": @(_loadedSourceRevision),
         @"sourceKind": _loadedSourceKind ?: @"MIDI"},
-      @"notes": notes, @"contexts": @[@{@"role": @"melody", @"notes": notes,
-        @"sourceId": @(_loadedSourceId), @"sourceRevision": @(_loadedSourceRevision)}],
+      @"notes": notes, @"contexts": contexts,
       @"keyRoot": keyScale[@"root"] ?: [NSNull null],
       @"scale": keyScale[@"scale"] ?: @0,
       @"targetSpan": @(targetSpan), @"variation": @1,
@@ -1617,6 +1694,14 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSArray<NSNumber *> *roles = purpose == 5 ? @[@1, @2] :
     purpose == 6 ? @[@1, @2, @3] : @[@(purpose == 7 ? 0 : purpose)];
   Phrase input = purpose == 7 ? _draft : _original;
+  auto harmony = std::make_shared<Phrase>();
+  for (NSDictionary *entry in _contextSources) {
+    if ([entry[@"role"] isEqual:@"drums"]) continue;
+    Phrase aligned = [self contextPhrase:entry alignedTo:input];
+    auto count = std::min<uint32_t>(aligned.count, Capacity - harmony->count);
+    std::copy_n(aligned.notes.begin(), count, harmony->notes.begin() + harmony->count);
+    harmony->count += count;
+  }
   double sourceSpan = input.end - input.start;
   BOOL forceBuiltin = _forceBuiltinOnce; _forceBuiltinOnce = false;
   NSDictionary *provider = forceBuiltin ? nil : _providerPopup.selectedItem.representedObject;
@@ -1665,7 +1750,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
         input.end - input.start, instruction.UTF8String,
         draft->notes.data());
       else {
-        n = merlai_generate_context(input.notes.data(), input.count, nullptr, 0,
+        n = merlai_generate_context(input.notes.data(), input.count, harmony->notes.data(), harmony->count,
           sourceSpan, purpose, purpose == 4 ? sourceSpan * 2 : sourceSpan,
           keyRoot, scale, 1, draft->notes.data());
       }
@@ -1764,6 +1849,12 @@ extern "C" void merlai_ui_test_providers(NSView *view, NSArray *providers) {
 extern "C" NSDictionary *merlai_ui_test_request(NSView *view) {
   Phrase phrase{}; phrase.end = 4;
   return [(MerlaiPhrasePanel *)view generationRequestFor:phrase purpose:0];
+}
+extern "C" NSDictionary *merlai_ui_test_context_request(NSView *view, const Phrase *phrase) {
+  return [(MerlaiPhrasePanel *)view generationRequestFor:*phrase purpose:1];
+}
+extern "C" void merlai_ui_test_refresh_sources(NSView *view) {
+  [(MerlaiPhrasePanel *)view refreshSources];
 }
 extern "C" void merlai_ui_test_generation_progress(NSView *view, BOOL active) {
   if (active) [(MerlaiPhrasePanel *)view startGenerationProgress];
