@@ -74,7 +74,8 @@ int main() {
     assert(placeholder.accessibilityElement == NO);
     assert(placeholder.hidden);
     assert([roll.accessibilityLabel isEqualToString:@"MIDI候補差分表示"]);
-    assert(purpose.numberOfItems == 5);
+    assert(purpose.numberOfItems == 8);
+    assert([purpose.selectedItem.title isEqualToString:@"ベース＋コード"]);
     assert([purpose itemWithTitle:@"続きを生成"] != nil);
     assert(keyScale.numberOfItems == 25);
     assert([keyScale itemWithTitle:@"C Major"] != nil);
@@ -84,8 +85,7 @@ int main() {
       @"merlai.plan", @"merlai.generate", @"merlai.tabs", @"merlai.editor-roll",
       @"merlai.tool.inspect-context", @"merlai.tool.explain-harmony",
       @"merlai.cloud-quota-refresh",
-      @"merlai.editor-copy", @"merlai.editor-undo", @"merlai.editor-compare", @"merlai.editor-audition",
-      @"merlai.editor-confirm"];
+      @"merlai.editor-undo", @"merlai.editor-compare", @"merlai.editor-midi-drag"];
     NSEvent *probe = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSZeroPoint
       modifierFlags:0 timestamp:0 windowNumber:window.windowNumber context:nil eventNumber:0
       clickCount:1 pressure:1];
@@ -185,7 +185,6 @@ int main() {
     assert(merlai_ui_test_draft_count(restoredEditor) == 1);
     assert(merlai_ui_test_candidate_count(panel) == 1);
     assert([[drag valueForKey:@"enabled"] boolValue]);
-    assert(![[drag valueForKey:@"confirmed"] boolValue]);
     Phrase exported{}; merlai_ui_test_export_phrase(panel, &exported);
     assert(exported.count == 1 && exported.notes[0].pitch == 72);
     NSURL *dragURL = merlai_ui_test_drag_url(panel);
@@ -265,8 +264,8 @@ int main() {
     assert(merlai_ui_test_draft_count(panel) == candidate.count);
     assert(window.firstResponder != prompt);
 
-    NSArray<NSString *> *buttonIDs = @[@"merlai.editor-copy", @"merlai.editor-undo",
-      @"merlai.editor-compare", @"merlai.editor-audition", @"merlai.editor-confirm"];
+    NSArray<NSString *> *buttonIDs = @[@"merlai.editor-undo",
+      @"merlai.editor-compare", @"merlai.editor-midi-drag"];
     for (NSString *identifier in buttonIDs) {
       NSView *button = find(panel, identifier);
       assert(button && !button.hidden);
@@ -305,7 +304,6 @@ int main() {
     merlai_ui_test_export_phrase(panel, &exported);
     assert(exported.count == 1 && exported.notes[0].pitch == 74);
     assert([[drag valueForKey:@"enabled"] boolValue]);
-    assert(![[drag valueForKey:@"confirmed"] boolValue]);
 
     [newestCandidate sendAction:newestCandidate.action to:newestCandidate.target];
     auto *compareCandidate = (NSButton *)find(panel, @"merlai.editor-compare");
@@ -313,7 +311,6 @@ int main() {
     assert([assistant.string containsString:@"候補比較"]);
     assert([assistant.string containsString:@"候補#6と候補#7"]);
     assert([assistant.string containsString:@"追加 1音・削除 1音"]);
-    assert(![[drag valueForKey:@"confirmed"] boolValue]);
 
     Phrase shifted = phrase;
     shifted.count = 1; shifted.notes[0].pitch = 78;
@@ -381,6 +378,39 @@ int main() {
     source.count = Capacity + 1;
     assert(!EncodeSavedPhrase(source));
     assert(!DecodeSavedPhrase([NSData dataWithBytes:&source length:sizeof(source)], restored));
+
+    NSView *arranger = merlai_ui_test_create();
+    merlai_ui_test_load_phrase(arranger, &phrase);
+    auto *generateParts = (NSButton *)find(arranger, @"merlai.generate");
+    [generateParts sendAction:generateParts.action to:generateParts.target];
+    for (int i = 0; i < 100 && !generateParts.enabled; ++i) pumpPolling(.02);
+    assert(generateParts.enabled && merlai_ui_test_candidate_count(arranger) == 2);
+    auto *arrangedBass = (NSButton *)find(arranger, @"merlai.candidate.1");
+    auto *arrangedChords = (NSButton *)find(arranger, @"merlai.candidate.0");
+    assert([arrangedBass.title containsString:@"ベース"]);
+    assert([arrangedChords.title containsString:@"コード"]);
+    [arrangedBass sendAction:arrangedBass.action to:arrangedBass.target];
+    Phrase bass{};
+    merlai_ui_test_export_phrase(arranger, &bass);
+    assert(bass.count && bass.start == phrase.start && bass.end == phrase.end);
+    assert(merlai_ui_test_drag_writer(arranger));
+    NSView *reopenedArranger = merlai_ui_test_create();
+    merlai_ui_test_restore(reopenedArranger, merlai_ui_test_snapshot(arranger));
+    assert(merlai_ui_test_candidate_count(reopenedArranger) == 2);
+    assert(merlai_ui_test_drag_writer(reopenedArranger));
+    NSMutableDictionary *legacy = [[NSPropertyListSerialization
+      propertyListWithData:merlai_ui_test_snapshot(arranger) options:0 format:nil error:nil] mutableCopy];
+    legacy[@"current"] = EncodeSavedPhrase(bass);
+    legacy[@"undo"] = @[EncodeSavedPhrase(phrase)];
+    legacy[@"hasDraft"] = @NO;
+    NSData *legacyData = [NSPropertyListSerialization dataWithPropertyList:legacy
+      format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    merlai_ui_test_restore(reopenedArranger, legacyData);
+    assert(merlai_ui_test_candidate_count(reopenedArranger) == 2);
+    Phrase migrated{};
+    merlai_ui_test_export_phrase(reopenedArranger, &migrated);
+    assert(migrated.count == bass.count && migrated.notes[0].pitch == bass.notes[0].pitch);
+    assert(merlai_ui_test_drag_writer(reopenedArranger));
 
     testPollingLifecycle(merlai_ui_test_create, merlai_ui_test_set_capture);
     puts("AU Cocoa UI focus, tab visibility, accessibility, and hit testing passed.");

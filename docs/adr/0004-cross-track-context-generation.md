@@ -1,5 +1,7 @@
 # 0004　別トラックを文脈にしたMIDI生成
 
+後続判断: 候補は独立した確定ステップなしでLogicへドラッグする。[ADR 0008](0008-arrangement-parts.md)
+
 **状態**　提案。0003の単一トラック編集を残しながら段階的に追加する。
 
 **追跡**　実装順序と受け入れ条件は[Issue #60](https://github.com/yoshitake945/Merlai/issues/60)で管理する。

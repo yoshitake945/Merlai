@@ -12,6 +12,7 @@ struct Host {
   bool playing = true;
   std::vector<int> keys;
   std::vector<int> releasedKeys;
+  std::vector<MIDITimeStamp> noteOffsets;
   static OSStatus timing(void *ctx, double *beat, double *tempo) {
     auto &h = *static_cast<Host *>(ctx);
     if (beat)
@@ -42,6 +43,7 @@ struct Host {
     auto &h = *static_cast<Host *>(ctx);
     const auto *p = &list->packet[0];
     for (unsigned i = 0; i < list->numPackets; i++, p = MIDIPacketNext(p)) {
+      if ((p->data[0] & 0xe0) == 0x80) h.noteOffsets.push_back(p->timeStamp);
       if ((p->data[0] & 0xf0) == 0x90 && p->data[2])
         h.keys.push_back(p->data[1]);
       if ((p->data[0] & 0xf0) == 0x80)
@@ -151,20 +153,20 @@ int main() {
                                     generated.notes.data());
   assert(generated.count == 2);
   assert(generated.notes[0].pitch >= 36 && generated.notes[0].pitch < 48);
-  set(Submit, proposal);
-  set(PlaybackMode, 1u);
-  block(1);
+  UInt32 retiredMode = 1;
+  assert(AudioUnitSetProperty(au, ReservedPlaybackMode, 0, 0, &retiredMode, sizeof(retiredMode)) ==
+         kAudioUnitErr_InvalidProperty);
   h.keys.clear();
+  h.releasedKeys.clear();
+  h.noteOffsets.clear();
   block(0);
   block(1);
-  assert((h.keys == std::vector<int>{60, 61, 62, 63, 65, 67}));
-  set(PlaybackMode, 0u);
-  h.keys.clear();
-  block(0);
-  block(1);
-  assert(h.keys.size() == 8);
+  assert((h.keys == std::vector<int>{60, 61, 62, 63, 64, 65, 66, 67}));
+  assert(h.releasedKeys == h.keys);
+  assert((h.noteOffsets == std::vector<MIDITimeStamp>{
+    0, 32, 64, 96, 128, 160, 192, 224, 0, 32, 64, 96, 128, 160, 192, 224
+  }));
   AudioUnitUninitialize(au);
   AudioComponentInstanceDispose(au);
-  puts("Capture 8, edit 6, original 8: installed Audio Unit host round-trip "
-       "passed.");
+  puts("Installed Audio Unit capture, state round-trip, and MIDI timing passed.");
 }

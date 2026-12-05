@@ -47,8 +47,8 @@ extern "C" void merlai_analyzer_reset(AudioAnalyzerState *);
 enum : unsigned {
   Arm = 65000,
   ReadPhrase,
-  Submit,
-  PlaybackMode,
+  ReservedSubmit,
+  ReservedPlaybackMode,
   Status,
   CaptureProgress,
   InstanceID,
