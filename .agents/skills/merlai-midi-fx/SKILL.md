@@ -9,6 +9,8 @@ Read [docs/midi-fx-development.md](../../../docs/midi-fx-development.md) before 
 
 Preserve these invariants:
 
+- Follow [ADR 0008](../../../docs/adr/0008-arrangement-parts.md): pass through source MIDI and export role-specific candidates directly to Logic for audition and editing.
+- Test reuse of one capture across generated parts, direct drag, and existing project-state restoration.
 - Never block MIDI or audio capture because a Cocoa text field or IME owns focus.
 - Keep render-thread work fixed-size and free of locks, allocation, process launch, and file I/O.
 - Treat building, installing the component, restarting Logic, and verifying the live UI as distinct steps. A running Logic process retains the previously loaded binary.

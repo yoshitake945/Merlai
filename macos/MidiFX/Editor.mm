@@ -47,14 +47,13 @@
 @interface MerlaiMIDIDragView : NSView <NSDraggingSource>
 @property(nonatomic, weak) id<MerlaiMIDIDragSource> source;
 @property(nonatomic) BOOL enabled;
-@property(nonatomic) BOOL confirmed;
+
 @end
 
 @implementation MerlaiMIDIDragView
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 - (void)setEnabled:(BOOL)enabled { _enabled = enabled; [self setNeedsDisplay:YES]; }
-- (void)setConfirmed:(BOOL)confirmed { _confirmed = confirmed; [self setNeedsDisplay:YES]; }
 - (void)drawRect:(NSRect)dirtyRect {
   NSColor *fill = self.enabled
     ? [NSColor colorWithRed:.16 green:.43 blue:.76 alpha:1]
@@ -64,9 +63,7 @@
                                     xRadius:6 yRadius:6] fill];
   NSDictionary *style = @{NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
     NSForegroundColorAttributeName: self.enabled ? NSColor.whiteColor : NSColor.disabledControlTextColor};
-  NSString *text = self.confirmed
-    ? @"↗ 確定版をLogicへドラッグ"
-    : @"↗ 未確定候補をLogicへドラッグ";
+  NSString *text = @"↗ 候補をLogicへドラッグ";
   NSSize size = [text sizeWithAttributes:style];
   [text drawAtPoint:NSMakePoint((NSWidth(self.bounds) - size.width) / 2,
                                 (NSHeight(self.bounds) - size.height) / 2)
@@ -269,7 +266,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 @interface MerlaiPhrasePanel : MerlaiPollingView <MerlaiMIDIDragSource, NSTextViewDelegate> {
   AudioUnit _unit;
   Phrase _original, _current, _draft;
-  std::vector<Phrase> _undo;
   MerlaiPromptTextView *_instruction;
   NSTextField *_message, *_captureSummary, *_activeSource, *_usageLabel, *_quotaLabel;
   NSTextView *_assistantMessage;
@@ -279,11 +275,11 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSMutableDictionary *_modelSelections;
   NSString *_selectedProviderId;
   MerlaiPopUpButton *_sourcePopup, *_purposePopup, *_keyScalePopup, *_providerPopup, *_modelPopup;
-  NSButton *_plan, *_generateButton, *_apply, *_originalButton, *_revisedButton, *_undoButton,
-    *_builtinButton;
+  NSButton *_plan, *_generateButton, *_builtinButton;
   NSButton *_cancelButton;
-  NSButton *_saveMIDIButton, *_showMIDIButton, *_editorRevisedButton, *_editorApplyButton;
+  NSButton *_saveMIDIButton, *_showMIDIButton;
   MerlaiMIDIDragView *_midiDragView;
+  MerlaiMIDIDragView *_editorDragView;
   NSProgressIndicator *_progress;
   MerlaiPianoRoll *_roll, *_editorRoll;
   NSView *_generationView, *_editorView, *_assistantPanel;
@@ -303,10 +299,10 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   uint64_t _generationRevision;
   uint64_t _loadedSourceId, _loadedSourceRevision;
   NSString *_loadedSourceName, *_loadedSourceKind;
+  NSDictionary *_capturedMeter;
   NSArray<NSDictionary *> *_providers;
   bool _loaded, _hasDraft, _forceBuiltinOnce;
   NSURL *_lastMIDIURL;
-  BOOL _auditioningRevised;
   BOOL _capturePresentationPending;
   BOOL _captureRequested;
 #if defined(MERLAI_UI_TESTING)
@@ -357,7 +353,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     [self label:@"1  入力を選ぶ" frame:NSMakeRect(240, 590, 100, 20) size:12 bold:YES];
     [self label:@"2  取り込む" frame:NSMakeRect(345, 590, 90, 20) size:12 bold:YES];
     [self label:@"3  候補を作る" frame:NSMakeRect(440, 590, 105, 20) size:12 bold:YES];
-    [self label:@"4  確定・配置" frame:NSMakeRect(550, 590, 110, 20) size:12 bold:YES];
+    [self label:@"4  Logicへ配置" frame:NSMakeRect(550, 590, 110, 20) size:12 bold:YES];
     [self button:@"2  フレーズを取り込む" action:@selector(arm:)
            frame:NSMakeRect(16, 543, 185, 32)];
     _captureSummary = [self label:@"未取り込み — Logicで先にサイクルを指定"
@@ -382,7 +378,9 @@ static NSString *PhraseSummary(const Phrase &phrase) {
            frame:NSMakeRect(350, 500, 98, 27)];
     _purposePopup = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(454, 500, 120, 27)];
     _purposePopup.accessibilityIdentifier = @"merlai.purpose";
-    [_purposePopup addItemsWithTitles:@[@"編集", @"ベース", @"コード", @"対旋律", @"続きを生成"]];
+    [_purposePopup addItemsWithTitles:@[@"編集", @"ベース", @"コード", @"対旋律", @"続きを生成",
+      @"ベース＋コード", @"ベース＋コード＋対旋律", @"選択候補を編集"]];
+    [_purposePopup selectItemAtIndex:5];
     _purposePopup.target = self; _purposePopup.action = @selector(settingsChanged:);
     [_generationView addSubview:_purposePopup];
     _keyScalePopup = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(580, 500, 116, 27)];
@@ -467,16 +465,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _generateButton = [self button:@"候補を生成" action:@selector(generate:)
                               frame:NSMakeRect(532, 208, 164, 30)];
     _generateButton.accessibilityIdentifier = @"merlai.generate";
-    _originalButton = [self button:@"原案を聴く" action:@selector(original:)
-                             frame:NSMakeRect(16, 163, 112, 30)];
-    _revisedButton = [self button:@"修正案を聴く" action:@selector(revised:)
-                            frame:NSMakeRect(136, 163, 120, 30)];
-    _originalButton.buttonType = NSButtonTypeToggle;
-    _revisedButton.buttonType = NSButtonTypeToggle;
-    _apply = [self button:@"候補を確定" action:@selector(apply:)
-                    frame:NSMakeRect(264, 163, 190, 30)];
-    _undoButton = [self button:@"一手戻す" action:@selector(undoEdit:)
-                         frame:NSMakeRect(462, 163, 100, 30)];
     _builtinButton = [self button:@"内蔵で生成" action:@selector(generateBuiltin:)
                             frame:NSMakeRect(570, 163, 126, 30)];
     _builtinButton.hidden = YES;
@@ -493,8 +481,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _showMIDIButton = [self button:@"Finderで表示" action:@selector(showMIDI:)
                                  frame:NSMakeRect(384, 126, 120, 30)];
     _saveMIDIButton.enabled = _showMIDIButton.enabled = NO;
-    _apply.enabled = _plan.enabled = _originalButton.enabled =
-        _revisedButton.enabled = _undoButton.enabled = NO;
+    _plan.enabled = NO;
     _message = [NSTextField wrappingLabelWithString:
       @"操作: ① Logicで黄色いサイクル範囲を指定  ② 取り込むを押す  ③ サイクル先頭から一周再生"];
     _message.frame = NSMakeRect(16, 60, 680, 62);
@@ -610,21 +597,16 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _editorRoll.accessibilityIdentifier = @"merlai.editor-roll";
     _editorRoll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [_editorView addSubview:_editorRoll];
-    _editorRevisedButton = [[MerlaiButton alloc] initWithFrame:NSZeroRect];
-    _editorRevisedButton.title = @"修正案を聴く"; _editorRevisedButton.target = self;
-    _editorRevisedButton.action = @selector(revised:);
-    _editorRevisedButton.buttonType = NSButtonTypeToggle;
-    _editorApplyButton = [[MerlaiButton alloc] initWithFrame:NSZeroRect];
-    _editorApplyButton.title = @"候補を確定"; _editorApplyButton.target = self;
-    _editorApplyButton.action = @selector(apply:);
+    _editorDragView = [[MerlaiMIDIDragView alloc] initWithFrame:NSMakeRect(392, 28, 240, 32)];
+    _editorDragView.source = self;
+    _editorDragView.accessibilityLabel = @"候補をLogicへドラッグ";
+    _editorDragView.accessibilityIdentifier = @"merlai.editor-midi-drag";
+    [_editorView addSubview:_editorDragView];
     NSArray *editorButtons = @[
-      [self editorButton:@"原案を聴く" action:@selector(original:)],
       [self editorButton:@"指示を修正" action:@selector(returnToInstruction:)],
       [self editorButton:@"前案と比較" action:@selector(compareCandidate:)],
-      _editorRevisedButton, _editorApplyButton,
     ];
-    NSArray<NSString *> *editorIDs = @[@"merlai.editor-copy", @"merlai.editor-undo",
-      @"merlai.editor-compare", @"merlai.editor-audition", @"merlai.editor-confirm"];
+    NSArray<NSString *> *editorIDs = @[@"merlai.editor-undo", @"merlai.editor-compare"];
     for (NSUInteger i = 0; i < editorButtons.count; ++i) {
       NSButton *button = editorButtons[i];
       button.frame = NSMakeRect(16 + i * 184, 28, 174, 32);
@@ -632,8 +614,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       button.accessibilityIdentifier = editorIDs[i];
       [_editorView addSubview:button];
     }
-    _editorRevisedButton.enabled = _editorApplyButton.enabled = NO;
-    _auditioningRevised = NO; [self updateAuditionButtons];
     self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [self startPollingWithInterval:.25];
     [self restorePersistentState];
@@ -658,8 +638,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     copy[@"phrase"] = EncodeSavedPhrase([self phraseFromCandidate:candidate]);
     [candidates addObject:copy];
   }
-  NSMutableArray *undo = [NSMutableArray arrayWithCapacity:_undo.size()];
-  for (const Phrase &phrase : _undo) [undo addObject:EncodeSavedPhrase(phrase)];
   NSDictionary *state = @{
     @"version": @1,
     @"original": EncodeSavedPhrase(_original),
@@ -674,7 +652,8 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     @"loadedSourceRevision": @(_loadedSourceRevision),
     @"loadedSourceName": _loadedSourceName ?: @"",
     @"loadedSourceKind": _loadedSourceKind ?: @"",
-    @"undo": undo,
+    @"capturedMeter": _capturedMeter ?: @{},
+    @"undo": @[],
     @"instruction": _instruction.string ?: @"",
     @"purpose": @(_purposePopup.indexOfSelectedItem),
     @"keyScale": @(_keyScalePopup.indexOfSelectedItem),
@@ -743,6 +722,10 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   _loadedSourceRevision = [state[@"loadedSourceRevision"] unsignedLongLongValue];
   _loadedSourceName = [state[@"loadedSourceName"] isKindOfClass:NSString.class] ? state[@"loadedSourceName"] : nil;
   _loadedSourceKind = [state[@"loadedSourceKind"] isKindOfClass:NSString.class] ? state[@"loadedSourceKind"] : nil;
+  NSDictionary *meter = state[@"capturedMeter"];
+  _capturedMeter = [meter isKindOfClass:NSDictionary.class] &&
+    [meter[@"tempo"] isKindOfClass:NSNumber.class] &&
+    [meter[@"signature"] isKindOfClass:NSString.class] ? meter : nil;
   [_candidates removeAllObjects];
   for (NSDictionary *candidate in state[@"candidates"]) {
     Phrase candidatePhrase{};
@@ -754,30 +737,42 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     [_candidates addObject:candidate];
     if (_candidates.count > 5) [_candidates removeObjectAtIndex:0];
   }
-  _undo.clear();
   NSArray *history = state[@"undo"];
-  for (NSUInteger i = history.count > 20 ? history.count - 20 : 0; i < history.count; ++i) {
-    Phrase phrase{};
-    if (DecodeSavedPhrase(history[i], phrase)) _undo.push_back(phrase);
+  if (history.count && current.count) {
+    NSDictionary *legacy = nil;
+    for (NSDictionary *card in _candidates) {
+      Phrase candidate = [self phraseFromCandidate:card];
+      if (candidate.count != current.count || candidate.start != current.start ||
+          candidate.end != current.end) continue;
+      BOOL identical = YES;
+      for (uint32_t i = 0; i < current.count && identical; ++i) {
+        const auto &a = candidate.notes[i], &b = current.notes[i];
+        identical = a.start == b.start && a.end == b.end && a.pitch == b.pitch &&
+                    a.channel == b.channel && a.velocity == b.velocity;
+      }
+      if (identical) { legacy = card; break; }
+    }
+    uint64_t selected = _selectedCandidateId;
+    if (!legacy) [self addCandidate:current purpose:@"旧プロジェクトの候補" instruction:@"" explanation:@""];
+    else _selectedCandidateId = [legacy[@"id"] unsignedLongLongValue];
+    if (!_hasDraft) { _draft = current; _hasDraft = YES; }
+    else _selectedCandidateId = selected;
+    _current = _original;
   }
   _instruction.string = [state[@"instruction"] isKindOfClass:NSString.class] ? state[@"instruction"] : _instruction.string;
   NSInteger purpose = [state[@"purpose"] integerValue]; if (purpose >= 0 && purpose < _purposePopup.numberOfItems) [_purposePopup selectItemAtIndex:purpose];
   NSInteger keyScale = [state[@"keyScale"] integerValue]; if (keyScale >= 0 && keyScale < _keyScalePopup.numberOfItems) [_keyScalePopup selectItemAtIndex:keyScale];
-  BOOL confirmed = !_undo.empty();
   if (_loaded) {
     [_roll setOriginal:_original]; [_editorRoll setOriginal:_original];
-    [_roll setProposal:_hasDraft ? _draft : _current visible:_hasDraft || confirmed];
-    [_editorRoll setProposal:_hasDraft ? _draft : _current visible:_hasDraft || confirmed];
+    [_roll setProposal:_draft visible:_hasDraft];
+    [_editorRoll setProposal:_draft visible:_hasDraft];
     _progress.doubleValue = 1;
     _captureSummary.stringValue = [NSString stringWithFormat:@"%u音を復元しました", _original.count];
     _activeSource.stringValue = [NSString stringWithFormat:@"使用中: %@", _loadedSourceName];
   }
   [self refreshCandidateCards];
-  _plan.enabled = _originalButton.enabled = _loaded;
-  _apply.enabled = _editorApplyButton.enabled = _hasDraft;
-  _revisedButton.enabled = _editorRevisedButton.enabled = _hasDraft || confirmed;
-  _undoButton.enabled = confirmed;
-  [self setExportEnabled:_hasDraft || confirmed confirmed:confirmed && !_hasDraft];
+  _plan.enabled = _loaded;
+  [self setExportEnabled:_hasDraft];
 }
 - (void)refreshCandidateCards {
   for (NSUInteger slot = 0; slot < _candidateButtons.count; ++slot) {
@@ -808,10 +803,22 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     @"explanation": explanation ?: @"", @"sourceId": @(_loadedSourceId),
     @"sourceRevision": @(_loadedSourceRevision)};
   [_candidates addObject:candidate];
-  if (_candidates.count > 5) [_candidates removeObjectAtIndex:0];
+  if (_candidates.count > 5) {
+    // Keep the latest result for each role when an older result can be evicted.
+    NSUInteger evict = 0;
+    for (NSUInteger i = 0; i + 1 < _candidates.count; ++i) {
+      BOOL hasLaterResult = NO;
+      for (NSUInteger j = i + 1; j < _candidates.count; ++j)
+        if ([_candidates[i][@"purpose"] isEqual:_candidates[j][@"purpose"]]) {
+          hasLaterResult = YES;
+          break;
+        }
+      if (hasLaterResult) { evict = i; break; }
+    }
+    [_candidates removeObjectAtIndex:evict];
+  }
   _selectedCandidateId = [candidate[@"id"] unsignedLongLongValue];
   [self refreshCandidateCards];
-  [self savePersistentState];
 }
 - (void)selectCandidate:(NSButton *)sender {
   NSUInteger slot = sender.tag - 8000;
@@ -819,18 +826,16 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSDictionary *candidate = _candidates[_candidates.count - 1 - slot];
   if ([candidate[@"sourceId"] unsignedLongLongValue] != _loadedSourceId ||
       [candidate[@"sourceRevision"] unsignedLongLongValue] != _loadedSourceRevision) {
-    _message.stringValue = @"入力元が更新されています。この候補は確定できません。"; return;
+    _message.stringValue = @"入力元が更新されています。この候補は選択できません。"; return;
   }
   _selectedCandidateId = [candidate[@"id"] unsignedLongLongValue];
   _draft = [self phraseFromCandidate:candidate]; _hasDraft = _draft.count > 0;
   [_roll setProposal:_draft visible:_hasDraft];
   [_editorRoll setOriginal:_original]; [_editorRoll setProposal:_draft visible:_hasDraft];
-  _apply.enabled = _revisedButton.enabled = _hasDraft;
-  _editorApplyButton.enabled = _editorRevisedButton.enabled = _hasDraft;
-  [self setExportEnabled:_hasDraft confirmed:NO];
+  [self setExportEnabled:_hasDraft];
   [self refreshCandidateCards];
   _message.stringValue = [NSString stringWithFormat:
-    @"候補#%@を選択: 原案 %u音 → 候補 %u音。試聴してから確定してください。",
+    @"候補#%@を選択: 原案 %u音 → 候補 %u音。Logicへドラッグできます。",
     candidate[@"id"], _original.count, _draft.count];
   [self savePersistentState];
 }
@@ -889,7 +894,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     baseline.count - retained - moved, PhraseSummary(baseline), PhraseSummary(candidate),
     candidateVelocity - baselineVelocity];
   [self appendConversationRole:@"assistant" content:comparison];
-  _message.stringValue = @"選択候補を前案とローカル比較しました。確定状態は変更していません。";
+  _message.stringValue = @"選択候補を前案とローカル比較しました。";
 }
 - (void)changeTab:(NSSegmentedControl *)sender {
   BOOL editing = sender.selectedSegment == 1;
@@ -901,22 +906,10 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   _tabs.selectedSegment = 0; [self changeTab:_tabs];
   [self.window makeFirstResponder:_instruction];
 }
-- (void)setExportEnabled:(BOOL)enabled confirmed:(BOOL)confirmed {
-  _midiDragView.enabled = enabled;
-  _midiDragView.confirmed = confirmed;
+- (void)setExportEnabled:(BOOL)enabled {
+  _midiDragView.enabled = _editorDragView.enabled = enabled;
   _saveMIDIButton.enabled = _showMIDIButton.enabled = enabled;
-  _apply.title = confirmed ? @"✓ 候補を確定済み" : @"候補を確定";
-  _editorApplyButton.title = _apply.title;
-  _editorApplyButton.enabled = _apply.enabled;
   _lastMIDIURL = nil;
-}
-- (void)updateAuditionButtons {
-  _originalButton.state = _auditioningRevised ? NSControlStateValueOff : NSControlStateValueOn;
-  _revisedButton.state = _auditioningRevised ? NSControlStateValueOn : NSControlStateValueOff;
-  _editorRevisedButton.state = _revisedButton.state;
-  _originalButton.title = _auditioningRevised ? @"原案を聴く" : @"✓ 原案を試聴中";
-  _revisedButton.title = _auditioningRevised ? @"✓ 候補を試聴中" : @"候補を聴く";
-  _editorRevisedButton.title = _revisedButton.title;
 }
 - (Phrase)exportPhrase { return _hasDraft ? _draft : _current; }
 - (NSURL *)writeCandidateToURL:(NSURL *)url error:(NSError **)error {
@@ -1026,12 +1019,11 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _captureSummary.stringValue = @"待機中 — 再生位置をサイクル先頭へ移動して再生";
   } else if (info.state == Ready && (!_loaded || _captureRequested)) {
     if ([self readCapturedPhrase:&_original] == noErr) {
-      UInt32 originalMode = 0;
-      AudioUnitSetProperty(_unit, PlaybackMode, 0, 0, &originalMode, sizeof(originalMode));
-      ++_generationRevision; _hasDraft = false;
-      _current = _original; _loaded = true; _captureRequested = NO; _undo.clear();
+      [self invalidateGeneration]; _hasDraft = false;
+      _current = _original; _loaded = true; _captureRequested = NO;
       _loadedSourceId = _instanceId; _loadedSourceRevision = 0;
       _loadedSourceName = _sourceName.stringValue; _loadedSourceKind = @"MIDI";
+      [self rememberCaptureMeter];
       [self clearCandidates];
       merlai_link_rename(_instanceId, _sourceName.stringValue.UTF8String);
       merlai_link_publish(_instanceId, _original);
@@ -1060,11 +1052,8 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _loadedSourceName, PhraseSummary(_original)];
   [_roll setOriginal:_original]; [_roll setProposal:_original visible:NO];
   [_editorRoll setOriginal:_original]; [_editorRoll setProposal:_original visible:NO];
-  _plan.enabled = _originalButton.enabled = YES;
-  _revisedButton.enabled = _undoButton.enabled = _apply.enabled = NO;
-  _editorRevisedButton.enabled = _editorApplyButton.enabled = NO;
-  [self setExportEnabled:NO confirmed:NO];
-  _auditioningRevised = NO; [self updateAuditionButtons];
+  _plan.enabled = YES;
+  [self setExportEnabled:NO];
   _message.stringValue =
     @"取り込み完了。青い原案を確認し、変更指示を書いて「変更内容を確認」を押してください。";
 }
@@ -1081,14 +1070,13 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _message.stringValue = @"入力元を読み込めませんでした。入力元で取り込みを完了してください。";
     return;
   }
-  UInt32 originalMode = 0;
-  AudioUnitSetProperty(_unit, PlaybackMode, 0, 0, &originalMode, sizeof(originalMode));
-  ++_generationRevision; _generateButton.enabled = YES; _hasDraft = false;
-  _original = _current = linked; _loaded = true; _undo.clear();
+  [self invalidateGeneration]; _generateButton.enabled = YES; _hasDraft = false;
+  _original = _current = linked; _loaded = true;
   [self clearCandidates];
   _loadedSourceId = source; _loadedSourceRevision = revision;
   _loadedSourceName = represented[@"name"] ?: @"別トラック";
   _loadedSourceKind = represented[@"kind"] ?: @"MIDI";
+  [self rememberCaptureMeter];
   [self savePersistentState];
   [_roll setOriginal:_original]; [_roll setProposal:_original visible:NO];
   [_editorRoll setOriginal:_original]; [_editorRoll setProposal:_original visible:NO];
@@ -1098,65 +1086,43 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   _activeSource.stringValue = [NSString stringWithFormat:@"使用中: %@ [%@]・%@・rev %llu",
     _loadedSourceName, _loadedSourceKind, PhraseSummary(linked),
     (unsigned long long)_loadedSourceRevision];
-  _plan.enabled = _originalButton.enabled = YES;
-  _revisedButton.enabled = _undoButton.enabled = _apply.enabled = NO;
-  _editorRevisedButton.enabled = _editorApplyButton.enabled = NO;
-  [self setExportEnabled:NO confirmed:NO];
-  _auditioningRevised = NO; [self updateAuditionButtons];
+  _plan.enabled = YES;
+  [self setExportEnabled:NO];
   _message.stringValue = @"別トラックの入力を読み込みました。生成目的を選び「候補を生成」を押してください。";
 }
 - (void)arm:(id)sender {
   UInt32 value = 1;
   if (AudioUnitSetProperty(_unit, Arm, 0, 0, &value, sizeof(value)) == noErr) {
-    ++_generationRevision; _generateButton.enabled = YES;
+    [self invalidateGeneration]; _generateButton.enabled = YES;
     _capturePresentationPending = NO;
     self.capturePending = YES;
     _captureRequested = YES;
     _activeSource.stringValue = @"使用中: 取り込み待機中";
-    _auditioningRevised = NO; [self updateAuditionButtons];
     _captureSummary.stringValue = @"待機中 — 再生位置をサイクル先頭へ移動して再生";
     _message.stringValue = @"取り込み待機中です。Logicをサイクル先頭から再生してください。";
   }
 }
-- (void)setMode:(BOOL)revised {
-  UInt32 value = revised;
-  AudioUnitSetProperty(_unit, PlaybackMode, 0, 0, &value, sizeof(value));
-  _auditioningRevised = revised;
-  [self updateAuditionButtons];
-  _message.stringValue = revised
-    ? @"修正案を選択中。次のサイクル先頭から切り替わります。"
-    : @"原案を選択中。次のサイクル先頭から切り替わります。";
-}
-- (void)original:(id)sender { [self setMode:NO]; }
-- (void)revised:(id)sender {
-  if (_loaded && _hasDraft && [self submit:_draft]) [self setMode:YES];
-  else if (_loaded && !_undo.empty() && [self submit:_current]) [self setMode:YES];
-}
 - (void)plan:(id)sender {
-  UInt32 originalMode = 0;
-  AudioUnitSetProperty(_unit, PlaybackMode, 0, 0, &originalMode, sizeof(originalMode));
-  _apply.enabled = _revisedButton.enabled = NO; _hasDraft = false;
-  _editorApplyButton.enabled = _editorRevisedButton.enabled = NO;
-  [self setExportEnabled:NO confirmed:NO];
   if (!_loaded) { _message.stringValue = @"先に原案を取り込んでください。"; return; }
-  _draft = _current;
-  int n = merlai_edit(_current.notes.data(), _current.count,
-    _current.end - _current.start, _instruction.string.UTF8String,
-    _draft.notes.data());
-  if (n < 0) {
+  Phrase preview = _original;
+  int n = merlai_edit(_original.notes.data(), _original.count,
+    _original.end - _original.start, _instruction.string.UTF8String,
+    preview.notes.data());
+  if (n <= 0) {
     _message.stringValue =
       @"指示を解釈できませんでした。「後半だけ半分に」「休符を増やして」などを試してください。";
-    [_roll setProposal:_current visible:NO]; return;
+    return;
   }
+  _draft = preview;
   _draft.count = n; [_roll setProposal:_draft visible:YES];
   [_editorRoll setOriginal:_original]; [_editorRoll setProposal:_draft visible:YES];
   [self addCandidate:_draft purpose:@"編集" instruction:_instruction.string
          explanation:@"内蔵ルールによるプレビュー"];
   _message.stringValue = [NSString stringWithFormat:
-    @"プレビュー: 青 %u音 → オレンジ %d音。よければ候補を確定してください。",
-    _current.count, n];
-  _hasDraft = true; _apply.enabled = _revisedButton.enabled = YES;
-  _editorApplyButton.enabled = _editorRevisedButton.enabled = YES;
+    @"プレビュー: 青 %u音 → オレンジ %d音。Logicへドラッグできます。",
+    _original.count, n];
+  _hasDraft = true; [self setExportEnabled:YES];
+  [self savePersistentState];
 }
 - (NSString *)bridgePath {
   CFBundleRef bundle = CFBundleGetBundleWithIdentifier(
@@ -1275,9 +1241,13 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   [_generationTimer invalidate]; _generationTimer = nil; _generationStarted = nil;
   _cancelButton.hidden = YES; _modelTask = nil;
 }
-- (void)cancelGeneration:(id)sender {
+- (void)invalidateGeneration {
   ++_generationRevision;
-  [_modelTask terminate]; [self stopGenerationProgress];
+  if (_modelTask.running) [_modelTask terminate];
+  [self stopGenerationProgress];
+}
+- (void)cancelGeneration:(id)sender {
+  [self invalidateGeneration];
   _generateButton.enabled = _plan.enabled = YES;
   _message.stringValue = @"生成を中止しました。既存の候補は変更していません。";
   _assistantMessage.string = @"生成を中止しました。";
@@ -1436,6 +1406,12 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   _effortPopup.enabled = _effortPopup.numberOfItems > 1 && _modelPopup.enabled;
   if (sender) [self savePersistentState];
 }
+- (void)rememberCaptureMeter {
+  MusicalContext context{}; UInt32 size = sizeof(context);
+  if (_unit) AudioUnitGetProperty(_unit, CurrentMusicalContext, 0, 0, &context, &size);
+  _capturedMeter = @{@"tempo": @(context.tempo),
+    @"signature": [NSString stringWithFormat:@"%g/%u", context.numerator, context.denominator]};
+}
 - (NSDictionary *)generationRequestFor:(const Phrase &)input
                                 purpose:(uint32_t)purpose {
   NSMutableArray *notes = [NSMutableArray arrayWithCapacity:input.count];
@@ -1449,10 +1425,9 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSString *source = [NSString stringWithFormat:@"%@ [%@]・%@・rev %llu",
     _loadedSourceName ?: @"このトラック", _loadedSourceKind ?: @"MIDI",
     PhraseSummary(input), (unsigned long long)_loadedSourceRevision];
-  MusicalContext context{}; UInt32 contextSize = sizeof(context);
-  AudioUnitGetProperty(_unit, CurrentMusicalContext, 0, 0, &context, &contextSize);
-  NSString *timeSignature = [NSString stringWithFormat:@"%g/%u",
-    context.numerator, context.denominator];
+  if (!_capturedMeter) [self rememberCaptureMeter];
+  NSNumber *tempo = _capturedMeter[@"tempo"];
+  NSString *timeSignature = _capturedMeter[@"signature"];
   NSDictionary *keyScale = _keyScalePopup.selectedItem.representedObject;
   double sourceSpan = input.end - input.start;
   double targetSpan = purpose == 4 ? sourceSpan * 2 : sourceSpan;
@@ -1466,7 +1441,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       @"instruction": _instruction.string ?: @"",
       @"purpose": @[@"edit", @"bass", @"chords", @"counter_melody", @"continue"][purpose],
       @"musicalContext": @{@"span": @(targetSpan),
-        @"tempo": context.tempo > 0 ? @(context.tempo) : [NSNull null],
+        @"tempo": tempo.doubleValue > 0 ? tempo : [NSNull null],
         @"timeSignature": timeSignature, @"source": source,
         @"sourceId": @(_loadedSourceId), @"sourceRevision": @(_loadedSourceRevision),
         @"sourceKind": _loadedSourceKind ?: @"MIDI"},
@@ -1628,8 +1603,6 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   [self generate:sender];
 }
 - (void)generate:(id)sender {
-  UInt32 originalMode = 0;
-  AudioUnitSetProperty(_unit, PlaybackMode, 0, 0, &originalMode, sizeof(originalMode));
   _suggestions = @[];
   for (NSButton *button in _suggestionButtons) button.hidden = YES;
   if (!_loaded) {
@@ -1637,10 +1610,14 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     return;
   }
   uint32_t purpose = (uint32_t)_purposePopup.indexOfSelectedItem;
-  Phrase input = purpose == 0 ? _current : _original;
-  auto draft = std::make_shared<Phrase>(_current);
+  if (purpose == 7 && !_hasDraft) {
+    _message.stringValue = @"先に編集する候補を選んでください。";
+    return;
+  }
+  NSArray<NSNumber *> *roles = purpose == 5 ? @[@1, @2] :
+    purpose == 6 ? @[@1, @2, @3] : @[@(purpose == 7 ? 0 : purpose)];
+  Phrase input = purpose == 7 ? _draft : _original;
   double sourceSpan = input.end - input.start;
-  if (purpose == 4) draft->end = draft->start + sourceSpan * 2;
   BOOL forceBuiltin = _forceBuiltinOnce; _forceBuiltinOnce = false;
   NSDictionary *provider = forceBuiltin ? nil : _providerPopup.selectedItem.representedObject;
   NSString *instruction = [_instruction.string copy];
@@ -1658,14 +1635,27 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     if ([alert runModal] != NSAlertFirstButtonReturn) return;
   }
   [self appendConversationRole:@"user" content:instruction];
-  NSDictionary *request = provider ? [self generationRequestFor:input purpose:purpose] : nil;
+  NSMutableArray<NSDictionary *> *requests = [NSMutableArray array];
+  if (provider)
+    for (NSNumber *role in roles)
+      [requests addObject:[self generationRequestFor:input purpose:role.unsignedIntValue]];
   uint64_t revision = ++_generationRevision;
   _generateButton.enabled = _plan.enabled = NO;
   _builtinButton.hidden = YES;
-  if (request) [self startGenerationProgress];
-  else _message.stringValue = @"内蔵ルールで候補を生成しています。";
+  [self startGenerationProgress];
   __weak MerlaiPhrasePanel *weakSelf = self;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    for (NSUInteger index = 0; index < roles.count; ++index) {
+    __block BOOL active = NO;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+      MerlaiPhrasePanel *panel = weakSelf;
+      active = panel && revision == panel->_generationRevision;
+    });
+    if (!active) break;
+    uint32_t purpose = roles[index].unsignedIntValue;
+    NSDictionary *request = requests.count ? requests[index] : nil;
+    auto draft = std::make_shared<Phrase>(input);
+    if (purpose == 4) draft->end = draft->start + sourceSpan * 2;
     NSString *bridgeError = nil;
     NSDictionary *modelResponse = nil;
     int n = request ? [weakSelf generateWithBridge:request revision:revision output:*draft error:&bridgeError
@@ -1684,12 +1674,15 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     dispatch_async(dispatch_get_main_queue(), ^{
       MerlaiPhrasePanel *panel = weakSelf;
       if (!panel || revision != panel->_generationRevision) return;
-      if (request) [panel stopGenerationProgress];
-      panel->_generateButton.enabled = panel->_plan.enabled = YES;
-      if (n < 0) {
+      if (index + 1 == roles.count) {
+        [panel stopGenerationProgress];
+        panel->_generateButton.enabled = panel->_plan.enabled = YES;
+      }
+      NSString *purposeName = @[@"編集", @"ベース", @"コード", @"対旋律", @"続き"][purpose];
+      if (n <= 0) {
         [panel appendConversationRole:@"assistant" content:bridgeError.length
-          ? [NSString stringWithFormat:@"生成できませんでした: %@", bridgeError]
-          : @"候補を生成できませんでした。指示を変更して再試行してください。"];
+          ? [NSString stringWithFormat:@"%@を生成できませんでした: %@", purposeName, bridgeError]
+          : [NSString stringWithFormat:@"%@候補を生成できませんでした。指示を変更して再試行してください。", purposeName]];
         if (request) {
           panel->_message.stringValue = [NSString stringWithFormat:
             @"モデル生成に失敗しました: %@ 「候補を生成」で再試行できます。",
@@ -1704,13 +1697,12 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       }
       panel->_draft = *draft;
       panel->_hasDraft = true;
-      [panel setExportEnabled:YES confirmed:NO];
+      [panel setExportEnabled:YES];
       [panel->_roll setProposal:panel->_draft visible:YES];
       [panel->_editorRoll setOriginal:panel->_original];
       [panel->_editorRoll setProposal:panel->_draft visible:YES];
-      NSString *purposeName = @[@"編集", @"ベース", @"コード", @"対旋律", @"続き"][purpose];
       panel->_message.stringValue = [NSString stringWithFormat:
-        @"%@候補: 青 %u音 → オレンジ %d音。適用前のプレビューです。",
+        @"%@候補: 青 %u音 → オレンジ %d音。Logicへドラッグできます。",
         purposeName, input.count, n];
       panel->_builtinButton.hidden = YES;
       NSString *explanation = modelResponse[@"message"] ?:
@@ -1720,50 +1712,17 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       if (modelResponse) [panel showAssistantResponse:modelResponse];
       else [panel appendConversationRole:@"assistant"
         content:@"内蔵ルールで候補を生成しました。必要なら指示を変えて再生成できます。"];
-      panel->_apply.enabled = panel->_revisedButton.enabled = YES;
-      panel->_editorApplyButton.enabled = panel->_editorRevisedButton.enabled = YES;
       [panel savePersistentState];
     });
+    }
   });
-}
-- (BOOL)submit:(const Phrase &)p {
-  if (AudioUnitSetProperty(_unit, Submit, 0, 0, &p, sizeof(p)) != noErr) {
-    _message.stringValue =
-      @"反映待ちです。サイクル再生を続けてからもう一度お試しください。";
-    return NO;
-  }
-  return YES;
-}
-- (void)apply:(id)sender {
-  if (!_hasDraft) return;
-  if (![self submit:_draft]) return;
-  _undo.push_back(_current); _current = _draft; _hasDraft = false; _apply.enabled = NO;
-  if (_undo.size() > 20) _undo.erase(_undo.begin());
-  _revisedButton.enabled = _undoButton.enabled = YES;
-  _editorApplyButton.enabled = NO; _editorRevisedButton.enabled = YES;
-  [self setExportEnabled:YES confirmed:YES];
-  [_roll setProposal:_current visible:YES]; [_editorRoll setProposal:_current visible:YES];
-  [self setMode:YES];
-  [self savePersistentState];
-}
-- (void)undoEdit:(id)sender {
-  if (_undo.empty() || ![self submit:_undo.back()]) return;
-  _current = _undo.back(); _undo.pop_back(); _apply.enabled = NO;
-  _hasDraft = false;
-  _undoButton.enabled = _revisedButton.enabled = !_undo.empty();
-  _editorRevisedButton.enabled = _revisedButton.enabled;
-  [_roll setProposal:_current visible:!_undo.empty()];
-  [_editorRoll setProposal:_current visible:!_undo.empty()];
-  [self setExportEnabled:YES confirmed:YES];
-  [self setMode:!_undo.empty()];
-  [self savePersistentState];
 }
 #if defined(MERLAI_UI_TESTING)
 - (void)loadPhraseForTesting:(const Phrase &)phrase {
-  _original = _current = phrase; _loaded = true; _hasDraft = false; _undo.clear();
+  _original = _current = phrase; _loaded = true; _hasDraft = false;
   _loadedSourceId = 1; _loadedSourceRevision = 1; [self clearCandidates];
   [_roll setOriginal:phrase]; [_editorRoll setOriginal:phrase];
-  _plan.enabled = _originalButton.enabled = YES;
+  _plan.enabled = YES;
 }
 - (uint32_t)draftCountForTesting { return _hasDraft ? _draft.count : 0; }
 - (BOOL)isEditingTextForTesting { return MerlaiIsEditingTextInView(self); }
@@ -1778,7 +1737,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
 - (void)setCandidateForTesting:(const Phrase &)phrase {
   _draft = phrase; _hasDraft = true;
   [self addCandidate:phrase purpose:@"テスト" instruction:@"候補を作る" explanation:@""];
-  [self setExportEnabled:YES confirmed:NO];
+  [self setExportEnabled:YES];
   [self savePersistentState];
 }
 - (Phrase)exportPhraseForTesting { return [self exportPhrase]; }

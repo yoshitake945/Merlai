@@ -19,12 +19,10 @@ class MerlaiFX : public ausdk::AUBase {
   };
   std::array<Message, 4096> queue{};
   size_t queued = 0;
-  bool overflow = false, editing = false, wasPlaying = false;
+  bool overflow = false, wasPlaying = false;
   double previousEnd = -1;
   AUMIDIOutputCallbackStruct callback{};
-  // The UI reads a finished capture only, and publishes one pending edit at a
-  // time.
-  Phrase captured, mailbox, active;
+  Phrase captured;
   std::atomic<int> state{Idle};
   std::atomic<uint32_t> captureCount{0};
   std::atomic<double> captureStart{0}, captureEnd{0}, capturePosition{0};
@@ -32,18 +30,8 @@ class MerlaiFX : public ausdk::AUBase {
   std::atomic<float> timeNumerator{4};
   std::atomic<uint32_t> timeDenominator{4};
   const uint64_t instanceId;
-  std::atomic<bool> pending{false}, wantEdit{false}, bypass{false};
-  bool sounding[16][128]{};
+  std::atomic<bool> bypass{false};
   std::atomic<bool> resetRequested{false};
-  struct Event {
-    double beat;
-    UInt8 status, a, b;
-  };
-  std::array<Event, Capacity * 2> events{};
-  size_t eventCount = 0;
-  // Ordered by the control thread before publication.
-  std::array<Event, Capacity * 2> prepared{};
-  size_t preparedCount = 0;
   std::vector<UInt8> editorSnapshot;
   std::mutex editorSnapshotMutex;
   void send(const AudioTimeStamp &time, UInt32 offset, UInt8 status, UInt8 a,
@@ -56,14 +44,6 @@ class MerlaiFX : public ausdk::AUBase {
     size_t length = ((status & 0xe0) == 0xc0) ? 2 : 3;
     MIDIPacketListAdd(&list, sizeof(list), packet, offset, length, data);
     callback.midiOutputCallback(callback.userData, &time, 0, &list);
-    if ((status & 0xf0) == 0x90 || (status & 0xf0) == 0x80)
-      sounding[status & 15][a] = ((status & 0xf0) == 0x90 && b != 0);
-  }
-  void silence(const AudioTimeStamp &time, UInt32 offset) {
-    for (int ch = 0; ch < 16; ++ch)
-      for (int k = 0; k < 128; ++k)
-        if (sounding[ch][k])
-          send(time, offset, 0x80 | ch, k, 0);
   }
   void capture(const Message &m, double beat) {
     double t = beat - captured.start;
@@ -91,8 +71,7 @@ class MerlaiFX : public ausdk::AUBase {
         captured.notes[i].end = captured.end - captured.start;
     state = captured.count ? Ready : Failed;
   }
-  void boundary(const AudioTimeStamp &time, UInt32 offset, double left,
-                double right) {
+  void boundary(double left, double right) {
     // A host can announce the same loop start in adjacent render calls.
     // Complete at the right edge so a repeated start cannot publish an empty capture.
     if (state == Armed) {
@@ -105,17 +84,7 @@ class MerlaiFX : public ausdk::AUBase {
       captureCount.store(0, std::memory_order_relaxed);
       state = Capturing;
     }
-    if (pending.load()) {
-      active = mailbox;
-      eventCount = preparedCount;
-      std::copy_n(prepared.begin(), eventCount, events.begin());
-      pending = false;
-    }
-    bool next = wantEdit && !bypass && active.count && active.start == left &&
-                active.end == right;
-    if (editing || next)
-      silence(time, offset);
-    editing = next;
+
   }
 
 public:
@@ -206,40 +175,22 @@ public:
           std::abs(previousEnd - right) <= frames * step &&
           std::abs(beat - left) <= frames * step)
         finish();
-      // Transport changes must not synthesize note-offs in pass-through mode.
-      if (editing)
-        silence(time, 0);
-      editing = false;
       if (state == Capturing &&
           (!loop || overflow || std::abs(beat - left) > 2 * step))
         state = Failed;
     }
-    if (!loop || bypass)
-      editing = false;
     size_t input = 0;
     auto segment = [&](UInt32 begin, UInt32 end, double pos) {
       if (loop && pos >= left - step && pos <= left + step)
-        boundary(time, begin, left, right);
-      auto first =
-          std::lower_bound(events.begin(), events.begin() + eventCount,
-                           pos - active.start - 0.5 * step,
-                           [](const Event &e, double b) { return e.beat < b; });
+        boundary(left, right);
       for (UInt32 f = begin; f < end; ++f) {
         const double now = pos + (f - begin) * step;
         while (input < queued && queue[input].offset <= f) {
           const auto &m = queue[input++];
-          bool isNote = (m.status & 0xe0) == 0x80;
           if (loop && state == Capturing && now >= left && now < right)
             capture(m, now);
-          if (!(editing && isNote && now >= left && now < right))
-            send(time, f, m.status, m.a, m.b);
+          send(time, f, m.status, m.a, m.b);
         }
-        if (editing)
-          while (first != events.begin() + eventCount &&
-                 active.start + first->beat <= now + 0.5 * step) {
-            send(time, f, first->status, first->a, first->b);
-            ++first;
-          }
       }
     };
     UInt32 split = frames;
@@ -300,12 +251,7 @@ public:
     case CurrentMusicalContext:
       size = sizeof(MusicalContext);
       return noErr;
-    case Submit:
-      size = sizeof(Phrase);
-      writable = true;
-      return noErr;
     case Arm:
-    case PlaybackMode:
     case kAudioUnitProperty_BypassEffect:
       size = sizeof(UInt32);
       writable = true;
@@ -373,9 +319,6 @@ public:
         return kAudioUnitErr_CannotDoInCurrentContext;
       memcpy(out, &captured, sizeof(Phrase));
       return noErr;
-    case PlaybackMode:
-      *(UInt32 *)out = wantEdit;
-      return noErr;
     case kAudioUnitProperty_BypassEffect:
       *(UInt32 *)out = bypass;
       return noErr;
@@ -400,50 +343,14 @@ public:
       memcpy(&callback, data, size);
       return noErr;
     }
-    if (id == Submit && size == sizeof(Phrase)) {
-      if (pending)
-        return kAudioUnitErr_CannotDoInCurrentContext;
-      auto &p = *(const Phrase *)data;
-      if (p.count > Capacity || !std::isfinite(p.start) ||
-          !std::isfinite(p.end) || p.end <= p.start)
-        return paramErr;
-      for (unsigned i = 0; i < p.count; ++i) {
-        const auto &n = p.notes[i];
-        if (!std::isfinite(n.start) || !std::isfinite(n.end) || n.start < 0 ||
-            n.end < n.start || n.end > p.end - p.start + 0.001 ||
-            n.pitch > 127 || n.channel > 15 || n.velocity > 127)
-          return paramErr;
-      }
-      mailbox = p;
-      preparedCount = 0;
-      for (unsigned i = 0; i < p.count; ++i) {
-        const Note &n = p.notes[i];
-        prepared[preparedCount++] = {n.start, UInt8(0x90 | n.channel), n.pitch,
-                                     n.velocity};
-        prepared[preparedCount++] = {n.end, UInt8(0x80 | n.channel), n.pitch,
-                                     0};
-      }
-      std::sort(prepared.begin(), prepared.begin() + preparedCount,
-                [](const Event &a, const Event &b) {
-                  return a.beat == b.beat ? a.status < b.status
-                                          : a.beat < b.beat;
-                });
-      pending = true;
-      return noErr;
-    }
     if (size == sizeof(UInt32)) {
       bool enabled = *(const UInt32 *)data != 0;
       if (id == Arm) {
-        wantEdit = false;
         captureCount.store(0, std::memory_order_relaxed);
         captureStart.store(0, std::memory_order_relaxed);
         captureEnd.store(0, std::memory_order_relaxed);
         capturePosition.store(0, std::memory_order_relaxed);
         state = Armed;
-        return noErr;
-      }
-      if (id == PlaybackMode) {
-        wantEdit = enabled;
         return noErr;
       }
       if (id == kAudioUnitProperty_BypassEffect) {
