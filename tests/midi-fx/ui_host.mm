@@ -14,6 +14,7 @@ extern "C" void merlai_ui_test_restore(NSView *, NSData *);
 extern "C" void merlai_ui_test_providers(NSView *, NSArray *);
 extern "C" NSDictionary *merlai_ui_test_request(NSView *);
 extern "C" NSDictionary *merlai_ui_test_context_request(NSView *, const Phrase *);
+extern "C" NSDictionary *merlai_ui_test_continuation_request(NSView *, const Phrase *);
 extern "C" void merlai_ui_test_refresh_sources(NSView *);
 extern "C" void merlai_ui_test_generation_progress(NSView *, BOOL);
 extern "C" void merlai_ui_test_load_phrase(NSView *, const Phrase *);
@@ -422,8 +423,28 @@ int main() {
     assert([merlai_ui_test_context_request(reopenedArranger, &phrase)[@"payload"][@"contexts"] isEqual:wireContexts]);
     assert(merlai_ui_test_candidate_count(reopenedArranger) == 2);
     assert(merlai_ui_test_drag_writer(reopenedArranger));
-    NSMutableDictionary *legacy = [[NSPropertyListSerialization
+    auto *continuation = (NSPopUpButton *)find(arranger, @"merlai.continuation-length");
+    assert(continuation.numberOfItems == 16);
+    assert([merlai_ui_test_continuation_request(arranger, &phrase)[@"payload"][@"targetSpan"]
+      doubleValue] == 8);
+    [continuation selectItemWithTitle:@"続き: 16小節追加"];
+    NSMutableDictionary *meterState = [[NSPropertyListSerialization
       propertyListWithData:merlai_ui_test_snapshot(arranger) options:0 format:nil error:nil] mutableCopy];
+    meterState[@"capturedMeter"] = @{@"tempo": @120, @"signature": @"6/8"};
+    merlai_ui_test_restore(arranger, [NSPropertyListSerialization dataWithPropertyList:meterState
+      format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil]);
+    assert([continuation.selectedItem.title isEqual:@"続き: 16小節追加"]);
+    assert([merlai_ui_test_continuation_request(arranger, &phrase)[@"payload"][@"targetSpan"]
+      doubleValue] == 52);
+    [(NSPopUpButton *)find(arranger, @"merlai.purpose") selectItemWithTitle:@"続きを生成"];
+    [generateParts sendAction:generateParts.action to:generateParts.target];
+    for (int i = 0; i < 100 && !generateParts.enabled; ++i) pumpPolling(.02);
+    Phrase continued{};
+    merlai_ui_test_export_phrase(arranger, &continued);
+    assert(generateParts.enabled && continued.count && continued.end - continued.start == 52);
+    assert(continued.notes[continued.count - 1].end > phrase.end - phrase.start);
+    NSMutableDictionary *legacy = [[NSPropertyListSerialization
+      propertyListWithData:merlai_ui_test_snapshot(reopenedArranger) options:0 format:nil error:nil] mutableCopy];
     legacy[@"current"] = EncodeSavedPhrase(bass);
     legacy[@"undo"] = @[EncodeSavedPhrase(phrase)];
     legacy[@"hasDraft"] = @NO;

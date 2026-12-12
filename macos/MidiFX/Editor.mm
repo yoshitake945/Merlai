@@ -9,6 +9,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <vector>
 
@@ -302,6 +303,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSDictionary *_capturedMeter;
   NSMutableArray<NSDictionary *> *_contextSources;
   MerlaiPopUpButton *_contextRole;
+  MerlaiPopUpButton *_continuationLength;
   NSArray<NSDictionary *> *_providers;
   bool _loaded, _hasDraft, _forceBuiltinOnce;
   NSURL *_lastMIDIURL;
@@ -387,6 +389,15 @@ static NSString *PhraseSummary(const Phrase &phrase) {
            frame:NSMakeRect(155, 163, 150, 27)].accessibilityIdentifier = @"merlai.context-add";
     [self button:@"追加文脈をクリア" action:@selector(clearContextSources:)
            frame:NSMakeRect(312, 163, 150, 27)];
+    _continuationLength = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(510, 126, 186, 30)];
+    _continuationLength.accessibilityIdentifier = @"merlai.continuation-length";
+    _continuationLength.accessibilityLabel = @"続きの追加小節数";
+    [_continuationLength addItemWithTitle:@"続き: 原案と同じ長さ"];
+    for (NSInteger bars = 2; bars <= 16; ++bars)
+      [_continuationLength addItemWithTitle:[NSString stringWithFormat:@"続き: %ld小節追加", (long)bars]];
+    _continuationLength.target = self;
+    _continuationLength.action = @selector(settingsChanged:);
+    [_generationView addSubview:_continuationLength];
     _purposePopup = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(454, 500, 120, 27)];
     _purposePopup.accessibilityIdentifier = @"merlai.purpose";
     [_purposePopup addItemsWithTitles:@[@"編集", @"ベース", @"コード", @"対旋律", @"続きを生成",
@@ -665,6 +676,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     @"loadedSourceKind": _loadedSourceKind ?: @"",
     @"capturedMeter": _capturedMeter ?: @{},
     @"contextSources": [_contextSources copy],
+    @"continuationLength": @(_continuationLength.indexOfSelectedItem),
     @"undo": @[],
     @"instruction": _instruction.string ?: @"",
     @"purpose": @(_purposePopup.indexOfSelectedItem),
@@ -739,6 +751,9 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     [meter[@"tempo"] isKindOfClass:NSNumber.class] &&
     [meter[@"signature"] isKindOfClass:NSString.class] ? meter : nil;
   [_contextSources removeAllObjects];
+  NSNumber *continuationLength = state[@"continuationLength"];
+  NSInteger lengthIndex = [continuationLength isKindOfClass:NSNumber.class] ? continuationLength.integerValue : 0;
+  [_continuationLength selectItemAtIndex:lengthIndex >= 0 && lengthIndex < _continuationLength.numberOfItems ? lengthIndex : 0];
   if ([state[@"contextSources"] isKindOfClass:NSArray.class]) {
     for (NSDictionary *entry in state[@"contextSources"]) {
       if (![entry isKindOfClass:NSDictionary.class] ||
@@ -1487,6 +1502,25 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   }
   return aligned;
 }
+- (double)targetSpanFor:(const Phrase &)input purpose:(uint32_t)purpose {
+  const double originalSpan = input.end - input.start;
+  if (purpose != 4) return originalSpan;
+  NSInteger selection = _continuationLength.indexOfSelectedItem;
+  if (selection <= 0) return originalSpan * 2;
+  double numerator = 4;
+  unsigned denominator = 4;
+  NSString *signature = _capturedMeter[@"signature"];
+  if (signature.length) {
+    double beats = 0;
+    unsigned unit = 0;
+    if (sscanf(signature.UTF8String, "%lf/%u", &beats, &unit) == 2 &&
+        std::isfinite(beats) && beats > 0 && beats <= 64 && unit > 0 && unit <= 128) {
+      numerator = beats;
+      denominator = unit;
+    }
+  }
+  return originalSpan + (selection + 1) * numerator * 4. / denominator;
+}
 - (NSDictionary *)generationRequestFor:(const Phrase &)input
                                 purpose:(uint32_t)purpose {
   NSArray *notes = [self wireNotes:input];
@@ -1507,8 +1541,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSNumber *tempo = _capturedMeter[@"tempo"];
   NSString *timeSignature = _capturedMeter[@"signature"];
   NSDictionary *keyScale = _keyScalePopup.selectedItem.representedObject;
-  double sourceSpan = input.end - input.start;
-  double targetSpan = purpose == 4 ? sourceSpan * 2 : sourceSpan;
+  double targetSpan = [self targetSpanFor:input purpose:purpose];
   return @{
     @"providerId": provider[@"id"] ?: @"",
     @"model": model,
@@ -1703,6 +1736,8 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     harmony->count += count;
   }
   double sourceSpan = input.end - input.start;
+  if (!_capturedMeter) [self rememberCaptureMeter];
+  double continuationSpan = [self targetSpanFor:input purpose:4];
   BOOL forceBuiltin = _forceBuiltinOnce; _forceBuiltinOnce = false;
   NSDictionary *provider = forceBuiltin ? nil : _providerPopup.selectedItem.representedObject;
   NSString *instruction = [_instruction.string copy];
@@ -1740,7 +1775,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     uint32_t purpose = roles[index].unsignedIntValue;
     NSDictionary *request = requests.count ? requests[index] : nil;
     auto draft = std::make_shared<Phrase>(input);
-    if (purpose == 4) draft->end = draft->start + sourceSpan * 2;
+    if (purpose == 4) draft->end = draft->start + continuationSpan;
     NSString *bridgeError = nil;
     NSDictionary *modelResponse = nil;
     int n = request ? [weakSelf generateWithBridge:request revision:revision output:*draft error:&bridgeError
@@ -1751,7 +1786,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
         draft->notes.data());
       else {
         n = merlai_generate_context(input.notes.data(), input.count, harmony->notes.data(), harmony->count,
-          sourceSpan, purpose, purpose == 4 ? sourceSpan * 2 : sourceSpan,
+          sourceSpan, purpose, purpose == 4 ? continuationSpan : sourceSpan,
           keyRoot, scale, 1, draft->notes.data());
       }
     }
@@ -1852,6 +1887,9 @@ extern "C" NSDictionary *merlai_ui_test_request(NSView *view) {
 }
 extern "C" NSDictionary *merlai_ui_test_context_request(NSView *view, const Phrase *phrase) {
   return [(MerlaiPhrasePanel *)view generationRequestFor:*phrase purpose:1];
+}
+extern "C" NSDictionary *merlai_ui_test_continuation_request(NSView *view, const Phrase *phrase) {
+  return [(MerlaiPhrasePanel *)view generationRequestFor:*phrase purpose:4];
 }
 extern "C" void merlai_ui_test_refresh_sources(NSView *view) {
   [(MerlaiPhrasePanel *)view refreshSources];
