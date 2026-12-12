@@ -81,7 +81,7 @@ int main() {
     assert(purpose.numberOfItems == 8);
     assert([purpose.selectedItem.title isEqualToString:@"ベース＋コード"]);
     assert([purpose itemWithTitle:@"続きを生成"] != nil);
-    assert(keyScale.numberOfItems == 25);
+    assert(keyScale.numberOfItems == 26);
     assert([keyScale itemWithTitle:@"C Major"] != nil);
     assert([keyScale itemWithTitle:@"B Minor"] != nil);
     NSArray<NSString *> *firstMouseIDs = @[@"merlai.instruction", @"merlai.source",
@@ -385,6 +385,17 @@ int main() {
 
     NSView *arranger = merlai_ui_test_create();
     merlai_ui_test_load_phrase(arranger, &phrase);
+    auto *arrangerKey = (NSPopUpButton *)find(arranger, @"merlai.key-scale");
+    [arrangerKey selectItemWithTitle:@"Key: 自動推定"];
+    assert([merlai_ui_test_context_request(arranger, &phrase)[@"payload"][@"keyRoot"] isEqual:NSNull.null]);
+    Phrase tonal{};
+    tonal.end = 10;
+    const uint8_t pitches[] = {60, 62, 64, 65, 67, 69, 71};
+    for (uint8_t pitch : pitches)
+      tonal.notes[tonal.count++] = {0, pitch == 60 ? 4. : 1., pitch, 90, 0};
+    NSDictionary *estimated = merlai_ui_test_context_request(arranger, &tonal)[@"payload"];
+    assert([estimated[@"keyRoot"] isEqual:@0] && [estimated[@"scale"] isEqual:@1]);
+    [arrangerKey selectItemAtIndex:0];
     uint64_t reserved = merlai_link_register();
     uint64_t contextId = merlai_link_register();
     merlai_link_rename(contextId, "Harmony fixture");

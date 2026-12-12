@@ -417,6 +417,8 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       }
     }
     [_generationView addSubview:_keyScalePopup];
+    [_keyScalePopup addItemWithTitle:@"Key: 自動推定"];
+    _keyScalePopup.lastItem.representedObject = @"auto";
     _keyScalePopup.target = self; _keyScalePopup.action = @selector(settingsChanged:);
     [self label:@"モデル" frame:NSMakeRect(16, 467, 44, 20) size:11 bold:YES];
     _providerPopup = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(64, 460, 170, 27)];
@@ -1521,6 +1523,38 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   }
   return originalSpan + (selection + 1) * numerator * 4. / denominator;
 }
+- (NSDictionary *)resolvedKeyFor:(const Phrase &)input {
+  id selection = _keyScalePopup.selectedItem.representedObject;
+  if (![selection isEqual:@"auto"]) return selection;
+  double weights[12]{};
+  double total = 0;
+  for (uint32_t i = 0; i < input.count; ++i) {
+    const auto &note = input.notes[i];
+    const double weight = note.end - note.start;
+    if (weight <= 0) continue;
+    weights[note.pitch % 12] += weight;
+    total += weight;
+  }
+  if (total <= 0 || std::count_if(std::begin(weights), std::end(weights),
+                                  [](double weight) { return weight > 0; }) < 5) return nil;
+  constexpr unsigned masks[] = {0xAB5, 0x5AD}; // Major and natural minor.
+  double best = -1, second = -1, bestCoverage = 0;
+  unsigned root = 0, scale = 0;
+  for (unsigned mode = 0; mode < 2; ++mode) {
+    for (unsigned tonic = 0; tonic < 12; ++tonic) {
+      double coverage = 0;
+      for (unsigned interval = 0; interval < 12; ++interval)
+        if (masks[mode] & (1u << interval)) coverage += weights[(tonic + interval) % 12];
+      double score = (coverage + .35 * weights[tonic]) / total;
+      if (score > best) {
+        second = best; best = score; bestCoverage = coverage / total;
+        root = tonic; scale = mode + 1;
+      } else if (score > second) second = score;
+    }
+  }
+  if (bestCoverage < .85 || best - second < .025) return nil;
+  return @{@"root": @(root), @"scale": @(scale)};
+}
 - (NSDictionary *)generationRequestFor:(const Phrase &)input
                                 purpose:(uint32_t)purpose {
   NSArray *notes = [self wireNotes:input];
@@ -1540,7 +1574,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   if (!_capturedMeter) [self rememberCaptureMeter];
   NSNumber *tempo = _capturedMeter[@"tempo"];
   NSString *timeSignature = _capturedMeter[@"signature"];
-  NSDictionary *keyScale = _keyScalePopup.selectedItem.representedObject;
+  NSDictionary *keyScale = [self resolvedKeyFor:input];
   double targetSpan = [self targetSpanFor:input purpose:purpose];
   return @{
     @"providerId": provider[@"id"] ?: @"",
@@ -1622,7 +1656,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     if (triads.count < 3 && present[root] && present[(root + 3) % 12] && present[(root + 7) % 12])
       [triads addObject:[PitchClassLabel(root) stringByAppendingString:@" minor"]];
   }
-  NSDictionary *keyScale = _keyScalePopup.selectedItem.representedObject;
+  NSDictionary *keyScale = [self resolvedKeyFor:_original];
   NSString *keyText = @"Key未指定";
   if (keyScale) {
     uint8_t root = [keyScale[@"root"] unsignedIntValue] % 12;
@@ -1741,7 +1775,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   BOOL forceBuiltin = _forceBuiltinOnce; _forceBuiltinOnce = false;
   NSDictionary *provider = forceBuiltin ? nil : _providerPopup.selectedItem.representedObject;
   NSString *instruction = [_instruction.string copy];
-  NSDictionary *keyScale = _keyScalePopup.selectedItem.representedObject;
+  NSDictionary *keyScale = [self resolvedKeyFor:input];
   uint32_t keyRoot = keyScale ? [keyScale[@"root"] unsignedIntValue] : 255;
   uint32_t scale = [keyScale[@"scale"] unsignedIntValue];
   if (provider && ![provider[@"available"] boolValue]) {
