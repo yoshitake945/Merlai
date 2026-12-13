@@ -478,6 +478,7 @@ func prompt(_ payload: GenerationPayload) throws -> Data {
     "Use contexts as role-labeled musical evidence. Respect keyRoot and scale when supplied. " +
     "Use conversation as prior user and assistant turns; the latest instruction is authoritative. " +
     "For continue, extend the motif through targetSpan rather than replacing its identity. " +
+    "When continuing with variation 0, repeat the source motif, preserving its pitches and rhythm, and trim at targetSpan. " +
     "For edit, preserve the source unless the instruction requests a change. " +
     "For bass, chords, or counter_melody, create that role using the source as musical context. Request:\n" + json).utf8)
 }
