@@ -517,6 +517,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _message = [NSTextField wrappingLabelWithString:
       @"操作: ① Logicで黄色いサイクル範囲を指定  ② 取り込むを押す  ③ サイクル先頭から一周再生"];
     _message.frame = NSMakeRect(16, 60, 680, 62);
+    _message.accessibilityIdentifier = @"merlai.message";
     _message.font = [NSFont systemFontOfSize:12];
     _message.textColor = [NSColor colorWithWhite:.86 alpha:1];
     [_generationView addSubview:_message];
@@ -1858,7 +1859,9 @@ static NSString *PhraseSummary(const Phrase &phrase) {
         } else {
           panel->_message.stringValue = purpose == 0
             ? @"内蔵編集ではこの指示を解釈できませんでした。LLMを選ぶか指示を変更してください。"
-            : @"この入力から内蔵候補を生成できませんでした。";
+            : purpose == 4
+              ? @"続きを生成できませんでした。前の候補は保持しています。追加する小節数を減らして再試行してください。"
+              : @"この入力から内蔵候補を生成できませんでした。";
         }
         return;
       }
