@@ -301,6 +301,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSString *_loadedSourceName, *_loadedSourceKind;
   NSDictionary *_capturedMeter;
   NSMutableArray<NSDictionary *> *_contextSources;
+  NSTextField *_contextSummary;
   MerlaiPopUpButton *_contextRole;
   NSArray<NSDictionary *> *_providers;
   bool _loaded, _hasDraft, _forceBuiltinOnce;
@@ -438,6 +439,9 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _roll.wantsLayer = YES; _roll.layer.cornerRadius = 5;
     _roll.layer.masksToBounds = YES; [_generationView addSubview:_roll];
     [self label:@"3  候補を生成、または文章で編集" frame:NSMakeRect(16, 246, 260, 22) size:13 bold:YES];
+    _contextSummary = [self label:@"追加文脈: なし" frame:NSMakeRect(282, 246, 414, 22) size:11 bold:NO];
+    _contextSummary.accessibilityIdentifier = @"merlai.context-summary";
+    _contextSummary.lineBreakMode = NSLineBreakByTruncatingTail;
     NSScrollView *promptScroll = [[NSScrollView alloc]
       initWithFrame:NSMakeRect(16, 188, 355, 52)];
     promptScroll.borderType = NSBezelBorder;
@@ -796,6 +800,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _activeSource.stringValue = [NSString stringWithFormat:@"使用中: %@", _loadedSourceName];
   }
   [self refreshCandidateCards];
+  [self refreshContextSummary];
   _plan.enabled = _loaded;
   [self setExportEnabled:_hasDraft];
 }
@@ -1078,12 +1083,28 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   [_roll setOriginal:_original]; [_roll setProposal:_original visible:NO];
   [_editorRoll setOriginal:_original]; [_editorRoll setProposal:_original visible:NO];
   _plan.enabled = YES;
+  [self refreshContextSummary];
   [self setExportEnabled:NO];
   _message.stringValue =
     @"取り込み完了。青い原案を確認し、変更指示を書いて「変更内容を確認」を押してください。";
 }
+- (void)refreshContextSummary {
+  NSDictionary *roles = @{@"chords": @"コード", @"bass": @"ベース", @"drums": @"ドラム", @"reference": @"参照"};
+  NSMutableArray<NSString *> *labels = [NSMutableArray array];
+  for (NSDictionary *entry in _contextSources) {
+    NSString *name = [entry[@"name"] isKindOfClass:NSString.class] ? entry[@"name"] : nil;
+    if (!name.length) name = [NSString stringWithFormat:@"入力 #%@", entry[@"sourceId"]];
+    Phrase aligned = [self contextPhrase:entry alignedTo:_original];
+    [labels addObject:[NSString stringWithFormat:@"%@（%@%@）", name, roles[entry[@"role"]],
+                      aligned.count ? @"" : @"・範囲外"]];
+  }
+  NSString *summary = labels.count ? [labels componentsJoinedByString:@"、"] : @"なし";
+  _contextSummary.stringValue = [@"追加文脈: " stringByAppendingString:summary];
+  _contextSummary.toolTip = _contextSummary.stringValue;
+}
 - (void)clearContextSources:(id)sender {
   [_contextSources removeAllObjects];
+  [self refreshContextSummary];
   _message.stringValue = @"追加文脈をクリアしました。";
   [self savePersistentState];
 }
@@ -1103,10 +1124,12 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     return [entry[@"sourceId"] isEqual:source];
   }];
   NSDictionary *entry = @{@"role": role, @"sourceId": source, @"sourceRevision": @(revision),
+                          @"name": selected[@"name"] ?: @"別トラック",
                           @"phrase": EncodeSavedPhrase(phrase)};
   if (previous != NSNotFound) _contextSources[previous] = entry;
   else if (_contextSources.count < 4) [_contextSources addObject:entry];
   else { _message.stringValue = @"追加文脈は4件までです。"; return; }
+  [self refreshContextSummary];
   _message.stringValue = [NSString stringWithFormat:@"追加文脈: %lu件。", (unsigned long)_contextSources.count];
   [self savePersistentState];
 }
@@ -1139,6 +1162,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   _activeSource.stringValue = [NSString stringWithFormat:@"使用中: %@ [%@]・%@・rev %llu",
     _loadedSourceName, _loadedSourceKind, PhraseSummary(linked),
     (unsigned long long)_loadedSourceRevision];
+  [self refreshContextSummary];
   _plan.enabled = YES;
   [self setExportEnabled:NO];
   _message.stringValue = @"別トラックの入力を読み込みました。生成目的を選び「候補を生成」を押してください。";
