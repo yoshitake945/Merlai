@@ -1647,6 +1647,69 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     @"文脈分析 — %@ [%@]、%@、範囲 %.1f拍、密度 %.2f音/拍、平均ベロシティ %.0f。",
     source, _loadedSourceKind ?: @"MIDI", PhraseSummary(_original), span,
     _original.count / span, velocity];
+  if (_contextSources.count) {
+    std::array<uint32_t, 12> pitchCounts{};
+    uint32_t totalNotes = 0;
+    std::vector<double> onsetSlots;
+    std::array<unsigned, 64> chordMasks{};
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    auto countNotes = [&](const Phrase &phrase, bool pitched) {
+      totalNotes += phrase.count;
+      for (uint32_t i = 0; i < phrase.count; ++i) {
+        onsetSlots.push_back(std::floor(phrase.notes[i].start * 4.));
+        if (pitched)
+          ++pitchCounts[phrase.notes[i].pitch % 12];
+      }
+    };
+    countNotes(_original, ![_loadedSourceKind isEqual:@"音声"]);
+    for (NSDictionary *entry in _contextSources) {
+      Phrase aligned = [self contextPhrase:entry alignedTo:_original];
+      if (!aligned.count) continue;
+      NSString *role = entry[@"role"];
+      bool pitched = ![role isEqual:@"drums"];
+      countNotes(aligned, pitched);
+      if ([role isEqual:@"chords"])
+        for (size_t beat = 0; beat < chordMasks.size() && beat + .5 < span; ++beat)
+          for (uint32_t i = 0; i < aligned.count; ++i) {
+            const auto &note = aligned.notes[i];
+            if (note.start <= beat + .5 && note.end > beat + .5)
+              chordMasks[beat] |= 1u << (note.pitch % 12);
+          }
+      NSString *summary = pitched ? PhraseSummary(aligned) :
+        [NSString stringWithFormat:@"%uイベント", aligned.count];
+      [parts addObject:[NSString stringWithFormat:@"%@: %@（%.2f音/拍）",
+        role, summary, aligned.count / span]];
+    }
+    if (parts.count) {
+      std::sort(onsetSlots.begin(), onsetSlots.end());
+      const auto attacks = std::unique(onsetSlots.begin(), onsetSlots.end()) - onsetSlots.begin();
+      NSMutableArray<NSString *> *pitchClasses = [NSMutableArray array];
+      for (uint8_t pitch = 0; pitch < 12; ++pitch)
+        if (pitchCounts[pitch])
+          [pitchClasses addObject:[NSString stringWithFormat:@"%@ %u", PitchClassLabel(pitch), pitchCounts[pitch]]];
+      analysis = [analysis stringByAppendingFormat:@"\n追加入力 — %@。\n合計密度 %.2f音/拍。発音位置（16分音符単位）: %ld箇所。使用音: %@。",
+        [parts componentsJoinedByString:@"、"], totalNotes / span, (long)attacks,
+        pitchClasses.count ? [pitchClasses componentsJoinedByString:@"、"] : @"なし"];
+      NSMutableArray<NSString *> *chords = [NSMutableArray array];
+      unsigned previous = 0;
+      for (size_t beat = 0; beat < chordMasks.size() && beat + .5 < span; ++beat) {
+        const unsigned mask = chordMasks[beat];
+        if (mask == previous) continue;
+        previous = mask;
+        for (unsigned root = 0; root < 12; ++root) {
+          const auto fifth = (1u << root) | (1u << ((root + 7) % 12));
+          const bool major = mask == (fifth | (1u << ((root + 4) % 12)));
+          const bool minor = mask == (fifth | (1u << ((root + 3) % 12)));
+          if (major || minor)
+            [chords addObject:[NSString stringWithFormat:@"%lu拍目 %@", (unsigned long)beat + 1,
+              [PitchClassLabel(root) stringByAppendingString:minor ? @"m" : @""]]];
+        }
+      }
+      if (chords.count)
+        analysis = [analysis stringByAppendingFormat:@"\nコード候補（拍の中央・冒頭64拍）: %@。",
+          [chords componentsJoinedByString:@" → "]];
+    }
+  }
   [self appendConversationRole:@"assistant" content:analysis];
   _message.stringValue = @"ローカルで文脈を分析しました。MIDIや会話は送信していません。";
 }
