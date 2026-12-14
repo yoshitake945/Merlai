@@ -1,6 +1,7 @@
 #include "../../macos/MidiFX/Phrase.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -79,12 +80,20 @@ int main() {
     AudioUnitRenderActionFlags flags = 0;
     assert(AudioUnitRender(unit, &flags, &time, 0, maximumFrames,
                            reinterpret_cast<AudioBufferList *>(&output)) == noErr);
-    assert(left[10] == 1.f && right[10] == .5f);
+    for (UInt32 frame = 0; frame < maximumFrames; ++frame) {
+      assert(left[frame] == (frame == 10 ? 1.f : 0.f));
+      assert(right[frame] == (frame == 10 ? .5f : 0.f));
+    }
   }
   Phrase onsets{};
   size = sizeof(onsets);
   assert(AudioUnitGetProperty(unit, ReadPhrase, 0, 0, &onsets, &size) == noErr);
   assert(onsets.count == 2);
+  AnalysisLevelInfo level{};
+  size = sizeof(level);
+  assert(AudioUnitGetProperty(unit, AnalysisLevel, 0, 0, &level, &size) == noErr);
+  assert(level.peak == 1.f);
+  assert(std::abs(level.rms - std::sqrt(2.5 / (4 * maximumFrames))) < 0.000001);
   assert((onsets.notes[0].pitch == 36 || onsets.notes[0].pitch == 38 ||
           onsets.notes[0].pitch == 42) &&
          onsets.notes[0].channel == 9 &&

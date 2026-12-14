@@ -1,5 +1,6 @@
 #include "Link.h"
 #include "Phrase.h"
+#include <cmath>
 #import "UIPolling.h"
 #import <AudioUnit/AUCocoaUIView.h>
 #import <Cocoa/Cocoa.h>
@@ -22,6 +23,7 @@ static BOOL MerlaiAnalyzerIsEditingTextInView(NSView *root) {
   BOOL _published;
   BOOL _capturePresentationPending;
   uint32_t _publishedCount;
+  AnalysisLevelInfo _level;
 #if defined(MERLAI_UI_TESTING)
   BOOL _useTestCapture;
   NSUInteger _testCaptureReads, _testPhraseReads;
@@ -124,6 +126,9 @@ static BOOL MerlaiAnalyzerIsEditingTextInView(NSView *root) {
       merlai_link_rename(_instanceId, _name.stringValue.UTF8String);
       merlai_link_publish(_instanceId, phrase);
       _published = YES; _publishedCount = phrase.count;
+      _level = {};
+      UInt32 levelSize = sizeof(_level);
+      if (_unit) AudioUnitGetProperty(_unit, AnalysisLevel, 0, 0, &_level, &levelSize);
       _capturePresentationPending = YES; self.capturePending = NO;
       [self presentCapturedPhrase];
     }
@@ -137,6 +142,10 @@ static BOOL MerlaiAnalyzerIsEditingTextInView(NSView *root) {
   _capturePresentationPending = NO;
   _progress.doubleValue = 1;
   _summary.stringValue = [NSString stringWithFormat:@"解析完了 • %uオンセット", _publishedCount];
+  if (_level.peak > 0 && _level.rms > 0)
+    _summary.stringValue = [_summary.stringValue stringByAppendingFormat:
+      @" • Peak %.1f dBFS / RMS %.1f dBFS", 20. * std::log10(_level.peak),
+      20. * std::log10(_level.rms)];
   _status.stringValue = @"Generator側の入力元一覧から、この共有名を選択できます。";
 }
 #if defined(MERLAI_UI_TESTING)
