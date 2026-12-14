@@ -398,6 +398,8 @@ int main() {
         [sourcePicker selectItem:item];
     auto *addContext = (NSButton *)find(arranger, @"merlai.context-add");
     [addContext sendAction:addContext.action to:addContext.target];
+    auto *contextSummary = (NSTextField *)find(arranger, @"merlai.context-summary");
+    assert([contextSummary.stringValue containsString:@"Harmony fixture（コード）"]);
     NSArray *wireContexts = merlai_ui_test_context_request(arranger, &phrase)[@"payload"][@"contexts"];
     assert(wireContexts.count == 2);
     assert([wireContexts[1][@"role"] isEqual:@"chords"]);
@@ -419,6 +421,8 @@ int main() {
     assert(merlai_ui_test_drag_writer(arranger));
     NSView *reopenedArranger = merlai_ui_test_create();
     merlai_ui_test_restore(reopenedArranger, merlai_ui_test_snapshot(arranger));
+    assert([((NSTextField *)find(reopenedArranger, @"merlai.context-summary")).stringValue
+      isEqual:contextSummary.stringValue]);
     assert([merlai_ui_test_context_request(reopenedArranger, &phrase)[@"payload"][@"contexts"] isEqual:wireContexts]);
     assert(merlai_ui_test_candidate_count(reopenedArranger) == 2);
     assert(merlai_ui_test_drag_writer(reopenedArranger));
