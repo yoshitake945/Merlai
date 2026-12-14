@@ -1,4 +1,5 @@
 #include "../../macos/MidiFX/Phrase.h"
+#include "../../macos/MidiFX/Link.h"
 #include "../../macos/MidiFX/SavedPhrase.h"
 #import <Cocoa/Cocoa.h>
 #import "../../macos/MidiFX/UIPolling.h"
@@ -12,6 +13,8 @@ extern "C" NSData *merlai_ui_test_snapshot(NSView *);
 extern "C" void merlai_ui_test_restore(NSView *, NSData *);
 extern "C" void merlai_ui_test_providers(NSView *, NSArray *);
 extern "C" NSDictionary *merlai_ui_test_request(NSView *);
+extern "C" NSDictionary *merlai_ui_test_context_request(NSView *, const Phrase *);
+extern "C" void merlai_ui_test_refresh_sources(NSView *);
 extern "C" void merlai_ui_test_generation_progress(NSView *, BOOL);
 extern "C" void merlai_ui_test_load_phrase(NSView *, const Phrase *);
 extern "C" uint32_t merlai_ui_test_draft_count(NSView *);
@@ -381,6 +384,26 @@ int main() {
 
     NSView *arranger = merlai_ui_test_create();
     merlai_ui_test_load_phrase(arranger, &phrase);
+    uint64_t reserved = merlai_link_register();
+    uint64_t contextId = merlai_link_register();
+    merlai_link_rename(contextId, "Harmony fixture");
+    Phrase context = phrase;
+    context.start += 1;
+    context.end += 1;
+    merlai_link_publish(contextId, context);
+    merlai_ui_test_refresh_sources(arranger);
+    auto *sourcePicker = (NSPopUpButton *)find(arranger, @"merlai.source");
+    for (NSMenuItem *item in sourcePicker.itemArray)
+      if ([item.representedObject[@"id"] unsignedLongLongValue] == contextId)
+        [sourcePicker selectItem:item];
+    auto *addContext = (NSButton *)find(arranger, @"merlai.context-add");
+    [addContext sendAction:addContext.action to:addContext.target];
+    NSArray *wireContexts = merlai_ui_test_context_request(arranger, &phrase)[@"payload"][@"contexts"];
+    assert(wireContexts.count == 2);
+    assert([wireContexts[1][@"role"] isEqual:@"chords"]);
+    assert([wireContexts[1][@"notes"][0][@"start"] doubleValue] == 1);
+    merlai_link_unregister(contextId);
+    merlai_link_unregister(reserved);
     auto *generateParts = (NSButton *)find(arranger, @"merlai.generate");
     [generateParts sendAction:generateParts.action to:generateParts.target];
     for (int i = 0; i < 100 && !generateParts.enabled; ++i) pumpPolling(.02);
@@ -396,6 +419,7 @@ int main() {
     assert(merlai_ui_test_drag_writer(arranger));
     NSView *reopenedArranger = merlai_ui_test_create();
     merlai_ui_test_restore(reopenedArranger, merlai_ui_test_snapshot(arranger));
+    assert([merlai_ui_test_context_request(reopenedArranger, &phrase)[@"payload"][@"contexts"] isEqual:wireContexts]);
     assert(merlai_ui_test_candidate_count(reopenedArranger) == 2);
     assert(merlai_ui_test_drag_writer(reopenedArranger));
     NSMutableDictionary *legacy = [[NSPropertyListSerialization
