@@ -1651,6 +1651,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     std::array<uint32_t, 12> pitchCounts{};
     uint32_t totalNotes = 0;
     std::vector<double> onsetSlots;
+    std::array<unsigned, 64> chordMasks{};
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     auto countNotes = [&](const Phrase &phrase, bool pitched) {
       totalNotes += phrase.count;
@@ -1667,6 +1668,13 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       NSString *role = entry[@"role"];
       bool pitched = ![role isEqual:@"drums"];
       countNotes(aligned, pitched);
+      if ([role isEqual:@"chords"])
+        for (size_t beat = 0; beat < chordMasks.size() && beat + .5 < span; ++beat)
+          for (uint32_t i = 0; i < aligned.count; ++i) {
+            const auto &note = aligned.notes[i];
+            if (note.start <= beat + .5 && note.end > beat + .5)
+              chordMasks[beat] |= 1u << (note.pitch % 12);
+          }
       NSString *summary = pitched ? PhraseSummary(aligned) :
         [NSString stringWithFormat:@"%uイベント", aligned.count];
       [parts addObject:[NSString stringWithFormat:@"%@: %@（%.2f音/拍）",
@@ -1682,6 +1690,24 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       analysis = [analysis stringByAppendingFormat:@"\n追加入力 — %@。\n合計密度 %.2f音/拍。発音位置（16分音符単位）: %ld箇所。使用音: %@。",
         [parts componentsJoinedByString:@"、"], totalNotes / span, (long)attacks,
         pitchClasses.count ? [pitchClasses componentsJoinedByString:@"、"] : @"なし"];
+      NSMutableArray<NSString *> *chords = [NSMutableArray array];
+      unsigned previous = 0;
+      for (size_t beat = 0; beat < chordMasks.size() && beat + .5 < span; ++beat) {
+        const unsigned mask = chordMasks[beat];
+        if (mask == previous) continue;
+        previous = mask;
+        for (unsigned root = 0; root < 12; ++root) {
+          const auto fifth = (1u << root) | (1u << ((root + 7) % 12));
+          const bool major = mask == (fifth | (1u << ((root + 4) % 12)));
+          const bool minor = mask == (fifth | (1u << ((root + 3) % 12)));
+          if (major || minor)
+            [chords addObject:[NSString stringWithFormat:@"%lu拍目 %@", (unsigned long)beat + 1,
+              [PitchClassLabel(root) stringByAppendingString:minor ? @"m" : @""]]];
+        }
+      }
+      if (chords.count)
+        analysis = [analysis stringByAppendingFormat:@"\nコード候補（拍の中央・冒頭64拍）: %@。",
+          [chords componentsJoinedByString:@" → "]];
     }
   }
   [self appendConversationRole:@"assistant" content:analysis];
