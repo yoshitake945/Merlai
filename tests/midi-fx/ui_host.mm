@@ -448,12 +448,19 @@ int main() {
     assert([merlai_ui_test_continuation_request(arranger, &phrase)[@"payload"][@"targetSpan"]
       doubleValue] == 52);
     [(NSPopUpButton *)find(arranger, @"merlai.purpose") selectItemWithTitle:@"続きを生成"];
+    auto *variation = (NSPopUpButton *)find(arranger, @"merlai.continuation-variation");
+    [variation selectItemWithTitle:@"反復を優先"];
+    merlai_ui_test_restore(arranger, merlai_ui_test_snapshot(arranger));
+    assert(variation.indexOfSelectedItem == 1);
+    assert([merlai_ui_test_continuation_request(arranger, &phrase)[@"payload"][@"variation"] isEqual:@0]);
     [generateParts sendAction:generateParts.action to:generateParts.target];
     for (int i = 0; i < 100 && !generateParts.enabled; ++i) pumpPolling(.02);
     Phrase continued{};
     merlai_ui_test_export_phrase(arranger, &continued);
     assert(generateParts.enabled && continued.count && continued.end - continued.start == 52);
     assert(continued.notes[continued.count - 1].end > phrase.end - phrase.start);
+    assert(continued.notes[phrase.count].pitch == phrase.notes[0].pitch);
+    assert(continued.notes[phrase.count].start == phrase.end - phrase.start);
     NSMutableDictionary *legacy = [[NSPropertyListSerialization
       propertyListWithData:merlai_ui_test_snapshot(reopenedArranger) options:0 format:nil error:nil] mutableCopy];
     legacy[@"current"] = EncodeSavedPhrase(bass);
@@ -467,6 +474,21 @@ int main() {
     merlai_ui_test_export_phrase(reopenedArranger, &migrated);
     assert(migrated.count == bass.count && migrated.notes[0].pitch == bass.notes[0].pitch);
     assert(merlai_ui_test_drag_writer(reopenedArranger));
+
+    Phrase dense = phrase;
+    dense.count = 200;
+    for (uint32_t i = 0; i < dense.count; ++i) dense.notes[i] = phrase.notes[i % phrase.count];
+    merlai_ui_test_load_phrase(arranger, &dense);
+    merlai_ui_test_set_candidate(arranger, &bass);
+    [generateParts sendAction:generateParts.action to:generateParts.target];
+    for (int i = 0; i < 100 && !generateParts.enabled; ++i) pumpPolling(.02);
+    auto *generationMessage = (NSTextField *)find(arranger, @"merlai.message");
+    assert(generateParts.enabled && [generationMessage.stringValue containsString:@"小節数を減らして"]);
+    assert(merlai_ui_test_candidate_count(arranger) == 1);
+    Phrase kept{};
+    merlai_ui_test_export_phrase(arranger, &kept);
+    assert(kept.count == bass.count && kept.notes[0].pitch == bass.notes[0].pitch);
+    assert(merlai_ui_test_drag_writer(arranger));
 
     testPollingLifecycle(merlai_ui_test_create, merlai_ui_test_set_capture);
     puts("AU Cocoa UI focus, tab visibility, accessibility, and hit testing passed.");

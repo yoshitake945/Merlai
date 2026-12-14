@@ -304,6 +304,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSMutableArray<NSDictionary *> *_contextSources;
   MerlaiPopUpButton *_contextRole;
   MerlaiPopUpButton *_continuationLength;
+  MerlaiPopUpButton *_continuationVariation;
   NSArray<NSDictionary *> *_providers;
   bool _loaded, _hasDraft, _forceBuiltinOnce;
   NSURL *_lastMIDIURL;
@@ -398,6 +399,13 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _continuationLength.target = self;
     _continuationLength.action = @selector(settingsChanged:);
     [_generationView addSubview:_continuationLength];
+    _continuationVariation = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(464, 163, 104, 27)];
+    _continuationVariation.accessibilityIdentifier = @"merlai.continuation-variation";
+    _continuationVariation.accessibilityLabel = @"続きのモチーフ変化";
+    [_continuationVariation addItemsWithTitles:@[@"変化あり", @"反復を優先"]];
+    _continuationVariation.target = self;
+    _continuationVariation.action = @selector(settingsChanged:);
+    [_generationView addSubview:_continuationVariation];
     _purposePopup = [[MerlaiPopUpButton alloc] initWithFrame:NSMakeRect(454, 500, 120, 27)];
     _purposePopup.accessibilityIdentifier = @"merlai.purpose";
     [_purposePopup addItemsWithTitles:@[@"編集", @"ベース", @"コード", @"対旋律", @"続きを生成",
@@ -509,6 +517,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     _message = [NSTextField wrappingLabelWithString:
       @"操作: ① Logicで黄色いサイクル範囲を指定  ② 取り込むを押す  ③ サイクル先頭から一周再生"];
     _message.frame = NSMakeRect(16, 60, 680, 62);
+    _message.accessibilityIdentifier = @"merlai.message";
     _message.font = [NSFont systemFontOfSize:12];
     _message.textColor = [NSColor colorWithWhite:.86 alpha:1];
     [_generationView addSubview:_message];
@@ -679,6 +688,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     @"capturedMeter": _capturedMeter ?: @{},
     @"contextSources": [_contextSources copy],
     @"continuationLength": @(_continuationLength.indexOfSelectedItem),
+    @"repeatMotif": @(_continuationVariation.indexOfSelectedItem == 1),
     @"undo": @[],
     @"instruction": _instruction.string ?: @"",
     @"purpose": @(_purposePopup.indexOfSelectedItem),
@@ -756,6 +766,8 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   NSNumber *continuationLength = state[@"continuationLength"];
   NSInteger lengthIndex = [continuationLength isKindOfClass:NSNumber.class] ? continuationLength.integerValue : 0;
   [_continuationLength selectItemAtIndex:lengthIndex >= 0 && lengthIndex < _continuationLength.numberOfItems ? lengthIndex : 0];
+  NSNumber *repeat = state[@"repeatMotif"];
+  [_continuationVariation selectItemAtIndex:[repeat isKindOfClass:NSNumber.class] && repeat.boolValue ? 1 : 0];
   if ([state[@"contextSources"] isKindOfClass:NSArray.class]) {
     for (NSDictionary *entry in state[@"contextSources"]) {
       if (![entry isKindOfClass:NSDictionary.class] ||
@@ -1593,7 +1605,8 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       @"notes": notes, @"contexts": contexts,
       @"keyRoot": keyScale[@"root"] ?: [NSNull null],
       @"scale": keyScale[@"scale"] ?: @0,
-      @"targetSpan": @(targetSpan), @"variation": @1,
+      @"targetSpan": @(targetSpan),
+      @"variation": @(purpose == 4 && _continuationVariation.indexOfSelectedItem == 1 ? 0 : 1),
       @"conversation": [_conversation copy],
     }
   };
@@ -1772,6 +1785,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   double sourceSpan = input.end - input.start;
   if (!_capturedMeter) [self rememberCaptureMeter];
   double continuationSpan = [self targetSpanFor:input purpose:4];
+  uint32_t continuationVariation = _continuationVariation.indexOfSelectedItem == 1 ? 0 : 1;
   BOOL forceBuiltin = _forceBuiltinOnce; _forceBuiltinOnce = false;
   NSDictionary *provider = forceBuiltin ? nil : _providerPopup.selectedItem.representedObject;
   NSString *instruction = [_instruction.string copy];
@@ -1821,7 +1835,7 @@ static NSString *PhraseSummary(const Phrase &phrase) {
       else {
         n = merlai_generate_context(input.notes.data(), input.count, harmony->notes.data(), harmony->count,
           sourceSpan, purpose, purpose == 4 ? continuationSpan : sourceSpan,
-          keyRoot, scale, 1, draft->notes.data());
+          keyRoot, scale, purpose == 4 ? continuationVariation : 1, draft->notes.data());
       }
     }
     draft->count = n < 0 ? 0 : (uint32_t)n;
@@ -1845,7 +1859,9 @@ static NSString *PhraseSummary(const Phrase &phrase) {
         } else {
           panel->_message.stringValue = purpose == 0
             ? @"内蔵編集ではこの指示を解釈できませんでした。LLMを選ぶか指示を変更してください。"
-            : @"この入力から内蔵候補を生成できませんでした。";
+            : purpose == 4
+              ? @"続きを生成できませんでした。前の候補は保持しています。追加する小節数を減らして再試行してください。"
+              : @"この入力から内蔵候補を生成できませんでした。";
         }
         return;
       }
