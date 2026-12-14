@@ -147,6 +147,9 @@ static BOOL MerlaiAnalyzerIsEditingTextInView(NSView *root) {
       @" • Peak %.1f dBFS / RMS %.1f dBFS", 20. * std::log10(_level.peak),
       20. * std::log10(_level.rms)];
   _status.stringValue = @"Generator側の入力元一覧から、この共有名を選択できます。";
+  if (_level.stereoWidth >= 0)
+    _status.stringValue = [_status.stringValue stringByAppendingFormat:
+      @" ステレオ幅（左右差） %.0f%%。", _level.stereoWidth * 100.];
 }
 #if defined(MERLAI_UI_TESTING)
 - (void)setCaptureInfoForTesting:(const CaptureInfo &)info phrase:(const Phrase &)phrase {
