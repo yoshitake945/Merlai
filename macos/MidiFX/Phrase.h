@@ -53,6 +53,12 @@ enum : unsigned {
   CaptureProgress,
   InstanceID,
   CurrentMusicalContext,
-  EditorSnapshot
+  EditorSnapshot,
+  AnalysisLevel
+};
+struct AnalysisLevelInfo {
+  float peak = 0;
+  float rms = 0;
+  float stereoWidth = -1; // Negative when no valid stereo energy was measured.
 };
 constexpr size_t EditorSnapshotLimit = 2 * 1024 * 1024;

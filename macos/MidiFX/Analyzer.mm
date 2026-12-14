@@ -13,6 +13,12 @@ class MerlaiAnalyzer : public ausdk::AUEffectBase {
   std::atomic<int> state{Idle};
   std::atomic<uint32_t> captureCount{0};
   std::atomic<double> captureStart{0}, captureEnd{0}, capturePosition{0};
+  double sumSquares = 0;
+  double stereoEnergy = 0, differenceEnergy = 0;
+  uint64_t sampleCount = 0;
+  float peak = 0;
+  std::atomic<float> completedPeak{0}, completedRms{0};
+  std::atomic<float> completedWidth{-1};
   const uint64_t instanceId;
   bool blockLoop = false;
   double blockBeat = 0, blockStep = 0, loopLeft = 0, loopRight = 0;
@@ -20,6 +26,10 @@ class MerlaiAnalyzer : public ausdk::AUEffectBase {
 
   void begin(double left, double right) AUSDK_RTSAFE {
     captured = {};
+    sumSquares = 0;
+    stereoEnergy = differenceEnergy = 0;
+    sampleCount = 0;
+    peak = 0;
     captured.start = left;
     captured.end = right;
     merlai_analyzer_reset(&detector);
@@ -30,6 +40,9 @@ class MerlaiAnalyzer : public ausdk::AUEffectBase {
     state.store(Capturing);
   }
   void finish() AUSDK_RTSAFE {
+    completedPeak.store(peak);
+    completedRms.store(sampleCount ? std::sqrt(sumSquares / sampleCount) : 0);
+    completedWidth.store(stereoEnergy > 0 ? std::sqrt(differenceEnergy / (2 * stereoEnergy)) : -1);
     state.store(captured.count ? Ready : Failed);
   }
 
@@ -93,6 +106,44 @@ public:
         !(format.mFormatFlags & kAudioFormatFlagIsFloat) ||
         format.mBitsPerChannel != 32)
       return noErr;
+    const auto &first = input.mBuffers[0];
+    const bool interleaved = input.mNumberBuffers == 1 && first.mNumberChannels == 2;
+    const bool planar = input.mNumberBuffers == 2 && first.mNumberChannels == 1 &&
+                        input.mBuffers[1].mNumberChannels == 1 && input.mBuffers[1].mData;
+    if (interleaved || planar) {
+      const auto *left = static_cast<const float *>(first.mData);
+      const auto *right = interleaved ? left + 1 : static_cast<const float *>(input.mBuffers[1].mData);
+      const UInt32 stride = interleaved ? 2 : 1;
+      const UInt32 samples = interleaved
+        ? first.mDataByteSize / (2 * sizeof(float))
+        : std::min(first.mDataByteSize, input.mBuffers[1].mDataByteSize) / sizeof(float);
+      for (UInt32 frame = 0; frame < std::min(frames, samples); ++frame) {
+        const double beat = blockBeat + frame * blockStep;
+        if (beat < loopLeft || beat >= loopRight) continue;
+        const double l = left[frame * stride], r = right[frame * stride];
+        if (!std::isfinite(l) || !std::isfinite(r)) continue;
+        stereoEnergy += l * l + r * r;
+        differenceEnergy += (l - r) * (l - r);
+      }
+    }
+    for (UInt32 bufferIndex = 0; bufferIndex < input.mNumberBuffers; ++bufferIndex) {
+      const auto &buffer = input.mBuffers[bufferIndex];
+      if (!buffer.mData || !buffer.mNumberChannels) continue;
+      const auto *samples = static_cast<const float *>(buffer.mData);
+      const UInt32 channels = buffer.mNumberChannels;
+      const UInt32 available = std::min(frames, buffer.mDataByteSize / UInt32(sizeof(float)) / channels);
+      for (UInt32 frame = 0; frame < available; ++frame) {
+        const double beat = blockBeat + frame * blockStep;
+        if (beat < loopLeft || beat >= loopRight) continue;
+        for (UInt32 channel = 0; channel < channels; ++channel) {
+          const float value = samples[frame * channels + channel];
+          if (!std::isfinite(value)) continue;
+          peak = std::max(peak, std::abs(value));
+          sumSquares += double(value) * value;
+          ++sampleCount;
+        }
+      }
+    }
     Onset onsets[64]{};
     size_t count = merlai_detect_onsets(
         &detector, static_cast<const float *>(input.mBuffers[0].mData), frames,
@@ -133,6 +184,9 @@ public:
       return noErr;
     case ReadPhrase:
       size = sizeof(Phrase);
+      return noErr;
+    case AnalysisLevel:
+      size = sizeof(AnalysisLevelInfo);
       return noErr;
     case CaptureProgress:
       size = sizeof(CaptureInfo);
@@ -184,6 +238,12 @@ public:
       if (state.load() != Ready)
         return kAudioUnitErr_CannotDoInCurrentContext;
       std::memcpy(out, &captured, sizeof(captured));
+      return noErr;
+    case AnalysisLevel:
+      if (state.load() != Ready) return kAudioUnitErr_CannotDoInCurrentContext;
+      *static_cast<AnalysisLevelInfo *>(out) = {
+        completedPeak.load(), completedRms.load(), completedWidth.load()
+      };
       return noErr;
     case InstanceID:
       *static_cast<uint64_t *>(out) = instanceId;
