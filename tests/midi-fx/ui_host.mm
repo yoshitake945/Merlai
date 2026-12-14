@@ -475,6 +475,21 @@ int main() {
     assert(migrated.count == bass.count && migrated.notes[0].pitch == bass.notes[0].pitch);
     assert(merlai_ui_test_drag_writer(reopenedArranger));
 
+    Phrase dense = phrase;
+    dense.count = 200;
+    for (uint32_t i = 0; i < dense.count; ++i) dense.notes[i] = phrase.notes[i % phrase.count];
+    merlai_ui_test_load_phrase(arranger, &dense);
+    merlai_ui_test_set_candidate(arranger, &bass);
+    [generateParts sendAction:generateParts.action to:generateParts.target];
+    for (int i = 0; i < 100 && !generateParts.enabled; ++i) pumpPolling(.02);
+    auto *generationMessage = (NSTextField *)find(arranger, @"merlai.message");
+    assert(generateParts.enabled && [generationMessage.stringValue containsString:@"小節数を減らして"]);
+    assert(merlai_ui_test_candidate_count(arranger) == 1);
+    Phrase kept{};
+    merlai_ui_test_export_phrase(arranger, &kept);
+    assert(kept.count == bass.count && kept.notes[0].pitch == bass.notes[0].pitch);
+    assert(merlai_ui_test_drag_writer(arranger));
+
     testPollingLifecycle(merlai_ui_test_create, merlai_ui_test_set_capture);
     puts("AU Cocoa UI focus, tab visibility, accessibility, and hit testing passed.");
   }

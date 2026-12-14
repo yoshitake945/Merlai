@@ -394,6 +394,9 @@ fn generate_context(
         return Err(());
     }
     let mut result = if purpose == GenerationPurpose::Continue {
+        if !valid_candidate(primary, source_span) {
+            return Err(());
+        }
         let mut source = primary.to_vec();
         source.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
         let mut output = Vec::new();
@@ -406,8 +409,11 @@ fn generate_context(
                 0
             };
             for note in &source {
-                if note.start + offset >= target_span || output.len() >= 2048 {
-                    continue;
+                if note.start + offset >= target_span {
+                    break;
+                }
+                if output.len() == 2048 {
+                    return Err(());
                 }
                 let mut copy = *note;
                 copy.start += offset;
@@ -691,6 +697,32 @@ mod tests {
         let groove = generate(&drum_onsets, 1., GenerationPurpose::Bass).unwrap();
         assert_eq!(groove.len(), 1);
         assert_eq!(groove[0].start, 0.);
+    }
+
+    #[test]
+    fn continuation_rejects_an_over_limit_result_instead_of_truncating() {
+        let source = [Note {
+            start: 0.,
+            end: 0.5,
+            pitch: 60,
+            velocity: 90,
+            channel: 0,
+        }];
+        let continue_to = |span| {
+            generate_context(
+                &source,
+                &[],
+                1.,
+                GenerationPurpose::Continue,
+                span,
+                255,
+                0,
+                0,
+            )
+        };
+        assert_eq!(continue_to(2048.).unwrap().len(), 2048);
+        assert!(continue_to(2048.5).is_err());
+        assert!(continue_to(f64::MAX).is_err());
     }
 
     #[test]
