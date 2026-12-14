@@ -402,6 +402,8 @@ int main() {
     Phrase context = phrase;
     context.start += 1;
     context.end += 1;
+    context.notes[context.count] = context.notes[0];
+    context.notes[context.count++].pitch = 67;
     merlai_link_publish(contextId, context);
     merlai_ui_test_refresh_sources(arranger);
     auto *sourcePicker = (NSPopUpButton *)find(arranger, @"merlai.source");
@@ -418,7 +420,8 @@ int main() {
     [contextAnalysis sendAction:contextAnalysis.action to:contextAnalysis.target];
     auto *arrangerAssistant = (NSTextView *)find(arranger, @"merlai.assistant-message");
     assert([arrangerAssistant.string containsString:@"chords:"]);
-    assert([arrangerAssistant.string containsString:@"合計密度 1.00音/拍"]);
+    assert([arrangerAssistant.string containsString:@"合計密度 1.25音/拍"]);
+    assert([arrangerAssistant.string containsString:@"発音位置（16分音符単位）: 4箇所"]);
     merlai_link_unregister(contextId);
     merlai_link_unregister(reserved);
     auto *generateParts = (NSButton *)find(arranger, @"merlai.generate");

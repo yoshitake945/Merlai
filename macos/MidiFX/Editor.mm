@@ -1650,12 +1650,15 @@ static NSString *PhraseSummary(const Phrase &phrase) {
   if (_contextSources.count) {
     std::array<uint32_t, 12> pitchCounts{};
     uint32_t totalNotes = 0;
+    std::vector<double> onsetSlots;
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     auto countNotes = [&](const Phrase &phrase, bool pitched) {
       totalNotes += phrase.count;
-      if (pitched)
-        for (uint32_t i = 0; i < phrase.count; ++i)
+      for (uint32_t i = 0; i < phrase.count; ++i) {
+        onsetSlots.push_back(std::floor(phrase.notes[i].start * 4.));
+        if (pitched)
           ++pitchCounts[phrase.notes[i].pitch % 12];
+      }
     };
     countNotes(_original, ![_loadedSourceKind isEqual:@"音声"]);
     for (NSDictionary *entry in _contextSources) {
@@ -1670,12 +1673,14 @@ static NSString *PhraseSummary(const Phrase &phrase) {
         role, summary, aligned.count / span]];
     }
     if (parts.count) {
+      std::sort(onsetSlots.begin(), onsetSlots.end());
+      const auto attacks = std::unique(onsetSlots.begin(), onsetSlots.end()) - onsetSlots.begin();
       NSMutableArray<NSString *> *pitchClasses = [NSMutableArray array];
       for (uint8_t pitch = 0; pitch < 12; ++pitch)
         if (pitchCounts[pitch])
           [pitchClasses addObject:[NSString stringWithFormat:@"%@ %u", PitchClassLabel(pitch), pitchCounts[pitch]]];
-      analysis = [analysis stringByAppendingFormat:@"\n追加入力 — %@。\n合計密度 %.2f音/拍。使用音: %@。",
-        [parts componentsJoinedByString:@"、"], totalNotes / span,
+      analysis = [analysis stringByAppendingFormat:@"\n追加入力 — %@。\n合計密度 %.2f音/拍。発音位置（16分音符単位）: %ld箇所。使用音: %@。",
+        [parts componentsJoinedByString:@"、"], totalNotes / span, (long)attacks,
         pitchClasses.count ? [pitchClasses componentsJoinedByString:@"、"] : @"なし"];
     }
   }
