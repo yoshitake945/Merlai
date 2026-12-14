@@ -414,6 +414,11 @@ int main() {
     assert(wireContexts.count == 2);
     assert([wireContexts[1][@"role"] isEqual:@"chords"]);
     assert([wireContexts[1][@"notes"][0][@"start"] doubleValue] == 1);
+    auto *contextAnalysis = (NSButton *)find(arranger, @"merlai.tool.inspect-context");
+    [contextAnalysis sendAction:contextAnalysis.action to:contextAnalysis.target];
+    auto *arrangerAssistant = (NSTextView *)find(arranger, @"merlai.assistant-message");
+    assert([arrangerAssistant.string containsString:@"chords:"]);
+    assert([arrangerAssistant.string containsString:@"合計密度 1.00音/拍"]);
     merlai_link_unregister(contextId);
     merlai_link_unregister(reserved);
     auto *generateParts = (NSButton *)find(arranger, @"merlai.generate");

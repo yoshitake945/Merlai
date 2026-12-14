@@ -1647,6 +1647,38 @@ static NSString *PhraseSummary(const Phrase &phrase) {
     @"文脈分析 — %@ [%@]、%@、範囲 %.1f拍、密度 %.2f音/拍、平均ベロシティ %.0f。",
     source, _loadedSourceKind ?: @"MIDI", PhraseSummary(_original), span,
     _original.count / span, velocity];
+  if (_contextSources.count) {
+    std::array<uint32_t, 12> pitchCounts{};
+    uint32_t totalNotes = 0;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    auto countNotes = [&](const Phrase &phrase, bool pitched) {
+      totalNotes += phrase.count;
+      if (pitched)
+        for (uint32_t i = 0; i < phrase.count; ++i)
+          ++pitchCounts[phrase.notes[i].pitch % 12];
+    };
+    countNotes(_original, ![_loadedSourceKind isEqual:@"音声"]);
+    for (NSDictionary *entry in _contextSources) {
+      Phrase aligned = [self contextPhrase:entry alignedTo:_original];
+      if (!aligned.count) continue;
+      NSString *role = entry[@"role"];
+      bool pitched = ![role isEqual:@"drums"];
+      countNotes(aligned, pitched);
+      NSString *summary = pitched ? PhraseSummary(aligned) :
+        [NSString stringWithFormat:@"%uイベント", aligned.count];
+      [parts addObject:[NSString stringWithFormat:@"%@: %@（%.2f音/拍）",
+        role, summary, aligned.count / span]];
+    }
+    if (parts.count) {
+      NSMutableArray<NSString *> *pitchClasses = [NSMutableArray array];
+      for (uint8_t pitch = 0; pitch < 12; ++pitch)
+        if (pitchCounts[pitch])
+          [pitchClasses addObject:[NSString stringWithFormat:@"%@ %u", PitchClassLabel(pitch), pitchCounts[pitch]]];
+      analysis = [analysis stringByAppendingFormat:@"\n追加入力 — %@。\n合計密度 %.2f音/拍。使用音: %@。",
+        [parts componentsJoinedByString:@"、"], totalNotes / span,
+        pitchClasses.count ? [pitchClasses componentsJoinedByString:@"、"] : @"なし"];
+    }
+  }
   [self appendConversationRole:@"assistant" content:analysis];
   _message.stringValue = @"ローカルで文脈を分析しました。MIDIや会話は送信していません。";
 }
